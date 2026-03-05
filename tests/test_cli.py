@@ -1,0 +1,429 @@
+from __future__ import annotations
+
+import json
+import os
+import tempfile
+import time
+import unittest
+from pathlib import Path
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from sv_curation_cli.cli import main, read_json, read_jsonl
+
+
+FIXTURES = Path(__file__).parent / "fixtures"
+
+
+def make_fake_igv(script_path: Path) -> None:
+    script_path.write_text(
+        """#!/usr/bin/env python3
+import pathlib
+import sys
+
+batch = None
+for i, arg in enumerate(sys.argv):
+    if arg == '-b' and i + 1 < len(sys.argv):
+        batch = pathlib.Path(sys.argv[i + 1])
+        break
+if batch is None:
+    print('missing -b', file=sys.stderr)
+    sys.exit(2)
+
+snapshot_dir = pathlib.Path('.')
+snapshot_names = []
+for line in batch.read_text(encoding='utf-8').splitlines():
+    line = line.strip()
+    if line.startswith('snapshotDirectory '):
+        snapshot_dir = pathlib.Path(line.split(' ', 1)[1])
+    if line.startswith('snapshot '):
+        snapshot_names.append(line.split(' ', 1)[1].strip())
+
+if not snapshot_names:
+    print('missing snapshot command', file=sys.stderr)
+    sys.exit(3)
+
+snapshot_dir.mkdir(parents=True, exist_ok=True)
+for snapshot_name in snapshot_names:
+    out = snapshot_dir / snapshot_name
+    out.write_bytes(b'fake-png')
+    print(f'wrote {out}')
+sys.exit(0)
+""",
+        encoding="utf-8",
+    )
+    script_path.chmod(0o755)
+
+
+class CliTestCase(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.tmpdir = Path(self.tmp.name)
+        self.runs_dir = self.tmpdir / "runs"
+        self.out_dir = self.tmpdir / "exports"
+        self.fake_igv = self.tmpdir / "fake_igv.py"
+        make_fake_igv(self.fake_igv)
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def _import_run(self, run_id: str, session_fixture: str) -> Path:
+        code = main(
+            [
+                "--runs-dir",
+                str(self.runs_dir),
+                "import",
+                "--run-id",
+                run_id,
+                "--sampled-tsv",
+                str(FIXTURES / "sample_sv.tsv"),
+                "--ref-session",
+                str(FIXTURES / session_fixture),
+                "--mat-session",
+                str(FIXTURES / session_fixture),
+                "--pat-session",
+                str(FIXTURES / session_fixture),
+            ]
+        )
+        self.assertEqual(code, 0)
+        return self.runs_dir / run_id
+
+    def test_import_rejects_missing_columns(self) -> None:
+        bad_tsv = self.tmpdir / "bad.tsv"
+        bad_tsv.write_text("CHROM\tPOS\nchr1\t10\n", encoding="utf-8")
+
+        code = main(
+            [
+                "--runs-dir",
+                str(self.runs_dir),
+                "import",
+                "--run-id",
+                "bad_run",
+                "--sampled-tsv",
+                str(bad_tsv),
+                "--ref-session",
+                str(FIXTURES / "sample_session_with_element.xml"),
+                "--mat-session",
+                str(FIXTURES / "sample_session_with_element.xml"),
+                "--pat-session",
+                str(FIXTURES / "sample_session_with_element.xml"),
+            ]
+        )
+        self.assertEqual(code, 2)
+
+    def test_import_rejects_unresolved_local_bam_paths(self) -> None:
+        bad_session = self.tmpdir / "bad_session.xml"
+        bad_session.write_text(
+            """<Session genome="hg38" version="8">
+  <Resources>
+    <Resource path="/not/a/real/path/HG002_PacBio-HiFi-Revio_48x.bam" type="bam" />
+  </Resources>
+  <Panel name="DataPanel">
+    <Track clazz="org.broad.igv.sam.AlignmentTrack" id="/not/a/real/path/HG002_PacBio-HiFi-Revio_48x.bam" name="HG002 PacBio HiFi 48X" />
+  </Panel>
+</Session>
+""",
+            encoding="utf-8",
+        )
+
+        code = main(
+            [
+                "--runs-dir",
+                str(self.runs_dir),
+                "import",
+                "--run-id",
+                "bad_paths",
+                "--sampled-tsv",
+                str(FIXTURES / "sample_sv.tsv"),
+                "--ref-session",
+                str(bad_session),
+                "--mat-session",
+                str(bad_session),
+                "--pat-session",
+                str(bad_session),
+            ]
+        )
+        self.assertEqual(code, 2)
+
+    def test_render_pacbio_core_creates_required_snapshots(self) -> None:
+        run_dir = self._import_run("render_ok", "sample_session_with_element.xml")
+
+        code = main(
+            [
+                "--runs-dir",
+                str(self.runs_dir),
+                "render",
+                "--run-id",
+                "render_ok",
+                "--profile",
+                "pacbio-core",
+                "--workers",
+                "2",
+                "--igv-cmd",
+                str(self.fake_igv),
+            ]
+        )
+        self.assertEqual(code, 0)
+
+        cases = read_jsonl(run_dir / "state" / "cases.jsonl")
+        self.assertTrue(cases)
+        derived = run_dir / "derived_sessions" / "ref_pacbio.xml"
+        xml_text = derived.read_text(encoding="utf-8")
+        self.assertIn("PacBio-HiFi-Revio", xml_text)
+        self.assertNotIn("Element-LngInsert", xml_text)
+        for case in cases:
+            self.assertEqual(case["evidence"]["render"]["status"], "complete")
+            for key in ["ref_pacbio", "mat_pacbio", "pat_pacbio"]:
+                path = Path(case["evidence"]["artifacts"][key])
+                self.assertTrue(path.exists(), f"missing {path}")
+
+    def test_render_include_element_missing_sets_flag_and_continues(self) -> None:
+        run_dir = self._import_run("missing_element", "sample_session_pacbio_only.xml")
+
+        code = main(
+            [
+                "--runs-dir",
+                str(self.runs_dir),
+                "render",
+                "--run-id",
+                "missing_element",
+                "--profile",
+                "pacbio-core",
+                "--include-element-long",
+                "--workers",
+                "2",
+                "--igv-cmd",
+                str(self.fake_igv),
+            ]
+        )
+        self.assertEqual(code, 0)
+
+        cases = read_jsonl(run_dir / "state" / "cases.jsonl")
+        for case in cases:
+            self.assertEqual(case["evidence"]["render"]["status"], "complete")
+            self.assertTrue(case["evidence"]["evidence_flags"]["element_missing"])
+
+    def test_curate_dry_run_and_export(self) -> None:
+        run_dir = self._import_run("dryrun", "sample_session_with_element.xml")
+
+        code = main(
+            [
+                "--runs-dir",
+                str(self.runs_dir),
+                "render",
+                "--run-id",
+                "dryrun",
+                "--profile",
+                "pacbio-core",
+                "--workers",
+                "2",
+                "--igv-cmd",
+                str(self.fake_igv),
+            ]
+        )
+        self.assertEqual(code, 0)
+
+        code = main(
+            [
+                "--runs-dir",
+                str(self.runs_dir),
+                "curate",
+                "--run-id",
+                "dryrun",
+                "--model",
+                "gpt-4.1",
+                "--dry-run",
+            ]
+        )
+        self.assertEqual(code, 0)
+
+        cases = read_jsonl(run_dir / "state" / "cases.jsonl")
+        for case in cases:
+            self.assertEqual(case["curation"]["status"], "complete")
+            result = case["curation"]["result"]
+            self.assertIn(result["decision"], {"benchmark_correct", "comparison_correct", "unsure"})
+            self.assertTrue(result["rationale_text"].strip())
+
+        code = main(
+            [
+                "--runs-dir",
+                str(self.runs_dir),
+                "export",
+                "--run-id",
+                "dryrun",
+                "--outdir",
+                str(self.out_dir),
+                "--formats",
+                "tsv,jsonl",
+            ]
+        )
+        self.assertEqual(code, 0)
+
+        tsv_path = self.out_dir / "dryrun_curation.tsv"
+        jsonl_path = self.out_dir / "dryrun_curation.jsonl"
+        self.assertTrue(tsv_path.exists())
+        self.assertTrue(jsonl_path.exists())
+
+        rows = [line for line in jsonl_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+        self.assertEqual(len(rows), len(cases))
+
+    def test_render_resume_skips_existing_without_force(self) -> None:
+        run_dir = self._import_run("resume", "sample_session_with_element.xml")
+
+        args = [
+            "--runs-dir",
+            str(self.runs_dir),
+            "render",
+            "--run-id",
+            "resume",
+            "--profile",
+            "pacbio-core",
+            "--workers",
+            "2",
+            "--igv-cmd",
+            str(self.fake_igv),
+        ]
+        code = main(args)
+        self.assertEqual(code, 0)
+
+        cases = read_jsonl(run_dir / "state" / "cases.jsonl")
+        first_path = Path(cases[0]["evidence"]["artifacts"]["ref_pacbio"])
+        self.assertTrue(first_path.exists())
+        first_mtime = first_path.stat().st_mtime
+
+        time.sleep(1.1)
+        code = main(args)
+        self.assertEqual(code, 0)
+        second_mtime = first_path.stat().st_mtime
+        self.assertEqual(first_mtime, second_mtime)
+
+    def test_curate_batch_creates_request_jsonl(self) -> None:
+        run_dir = self._import_run("batch_prepare", "sample_session_with_element.xml")
+        code = main(
+            [
+                "--runs-dir",
+                str(self.runs_dir),
+                "render",
+                "--run-id",
+                "batch_prepare",
+                "--profile",
+                "pacbio-core",
+                "--workers",
+                "2",
+                "--igv-cmd",
+                str(self.fake_igv),
+            ]
+        )
+        self.assertEqual(code, 0)
+
+        code = main(
+            [
+                "--runs-dir",
+                str(self.runs_dir),
+                "curate-batch",
+                "--run-id",
+                "batch_prepare",
+                "--model",
+                "gpt-4.1",
+                "--image-mode",
+                "data-url",
+            ]
+        )
+        self.assertEqual(code, 0)
+
+        run_doc = read_json(run_dir / "run.json")
+        state = run_doc["state"]["curate_batch"]
+        self.assertEqual(state["status"], "prepared")
+        request_file = Path(state["request_file"])
+        self.assertTrue(request_file.exists())
+        lines = [ln for ln in request_file.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        self.assertGreaterEqual(len(lines), 1)
+        first = json.loads(lines[0])
+        self.assertIn("custom_id", first)
+        self.assertEqual(first["url"], "/v1/chat/completions")
+        msgs = first["body"]["messages"]
+        self.assertEqual(msgs[0]["role"], "system")
+        self.assertEqual(msgs[1]["role"], "user")
+
+    def test_ingest_batch_results_updates_cases(self) -> None:
+        run_dir = self._import_run("batch_ingest", "sample_session_with_element.xml")
+        code = main(
+            [
+                "--runs-dir",
+                str(self.runs_dir),
+                "render",
+                "--run-id",
+                "batch_ingest",
+                "--profile",
+                "pacbio-core",
+                "--workers",
+                "2",
+                "--igv-cmd",
+                str(self.fake_igv),
+            ]
+        )
+        self.assertEqual(code, 0)
+
+        cases = read_jsonl(run_dir / "state" / "cases.jsonl")
+        results_path = self.tmpdir / "batch_results.jsonl"
+        with results_path.open("w", encoding="utf-8") as handle:
+            for case in cases:
+                body = {
+                    "id": "chatcmpl_fake",
+                    "object": "chat.completion",
+                    "model": "gpt-4.1",
+                    "choices": [
+                        {
+                            "index": 0,
+                            "message": {
+                                "role": "assistant",
+                                "content": json.dumps(
+                                    {
+                                        "decision": "benchmark_correct",
+                                        "rationale_text": "Mock batch rationale from synthetic result payload.",
+                                        "evidence_summary": "Mock summary from synthetic batch output.",
+                                        "confidence_note": "high",
+                                    }
+                                ),
+                            },
+                            "finish_reason": "stop",
+                        }
+                    ],
+                }
+                row = {
+                    "custom_id": case["case_id"],
+                    "response": {
+                        "status_code": 200,
+                        "body": body,
+                    },
+                    "error": None,
+                }
+                handle.write(json.dumps(row) + "\n")
+
+        code = main(
+            [
+                "--runs-dir",
+                str(self.runs_dir),
+                "ingest-batch-results",
+                "--run-id",
+                "batch_ingest",
+                "--results-jsonl",
+                str(results_path),
+                "--model-fallback",
+                "gpt-4.1",
+            ]
+        )
+        self.assertEqual(code, 0)
+
+        updated = read_jsonl(run_dir / "state" / "cases.jsonl")
+        for case in updated:
+            self.assertEqual(case["curation"]["status"], "complete")
+            self.assertEqual(case["curation"]["result"]["decision"], "benchmark_correct")
+            self.assertEqual(case["curation"]["result"]["prompt_version"], "v1-batch")
+
+
+if __name__ == "__main__":
+    unittest.main()

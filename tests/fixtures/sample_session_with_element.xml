@@ -1,0 +1,32 @@
+<Session genome="hg38" locus="chr1:900-1300" version="8">
+  <Resources>
+    <Resource index="https://giab-data.s3.amazonaws.com/defrabb_runs/20250117_v0.020_HG002Q100v1.1/results/asm_varcalls/GRCh38_HG002-T2TQ100v1.1-dipz2k/GRCh38_HG2-T2TQ100-V1.1_dipcall-z2k.hap2.bam.bai" path="https://giab-data.s3.amazonaws.com/defrabb_runs/20250117_v0.020_HG002Q100v1.1/results/asm_varcalls/GRCh38_HG002-T2TQ100v1.1-dipz2k/GRCh38_HG2-T2TQ100-V1.1_dipcall-z2k.hap2.bam" type="bam"/>
+    <Resource index="https://giab-data.s3.amazonaws.com/defrabb_runs/20250117_v0.020_HG002Q100v1.1/results/asm_varcalls/GRCh38_HG002-T2TQ100v1.1-dipz2k/GRCh38_HG2-T2TQ100-V1.1_dipcall-z2k.hap1.bam.bai" path="https://giab-data.s3.amazonaws.com/defrabb_runs/20250117_v0.020_HG002Q100v1.1/results/asm_varcalls/GRCh38_HG002-T2TQ100v1.1-dipz2k/GRCh38_HG2-T2TQ100-V1.1_dipcall-z2k.hap1.bam" type="bam"/>
+    <Resource index="https://giab-data.s3.amazonaws.com/defrabb_runs/20250117_v0.020_HG002Q100v1.1/results/draft_benchmarksets/GRCh38_HG002-T2TQ100v1.1-dipz2k_stvar-excluded/GRCh38_HG2-T2TQ100-V1.1_stvar_dipcall-z2k.vcf.gz.tbi" path="https://giab-data.s3.amazonaws.com/defrabb_runs/20250117_v0.020_HG002Q100v1.1/results/draft_benchmarksets/GRCh38_HG002-T2TQ100v1.1-dipz2k_stvar-excluded/GRCh38_HG2-T2TQ100-V1.1_stvar_dipcall-z2k.vcf.gz" type="vcf"/>
+    <Resource path="https://giab-data.s3.amazonaws.com/defrabb_runs/20250117_v0.020_HG002Q100v1.1/results/draft_benchmarksets/GRCh38_HG002-T2TQ100v1.1-dipz2k_stvar-excluded/GRCh38_HG2-T2TQ100-V1.1_stvar_dipcall-z2k.benchmark.bed" type="bed"/> 
+    <Resource index="https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/data/AshkenazimTrio/HG002_NA24385_son/PacBio_HiFi-Revio_20231031/HG002_PacBio-HiFi-Revio_20231031_48x_GRCh38-GIABv3.bam.bai" path="https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/data/AshkenazimTrio/HG002_NA24385_son/PacBio_HiFi-Revio_20231031/HG002_PacBio-HiFi-Revio_20231031_48x_GRCh38-GIABv3.bam" type="bam"/>
+  </Resources>
+<Panel height="170" name="DataPanel" width="1513">
+        <Track attributeKey="GRCh38_HG002-T2TQ100-V1.1_stvar.benchmark.bed" clazz="org.broad.igv.track.FeatureTrack" colorScale="ContinuousColorScale;0.0;23.0;255,255,255;0,0,178" fontSize="10" groupByStrand="false" id="https://giab-data.s3.amazonaws.com/defrabb_runs/20250117_v0.020_HG002Q100v1.1/results/draft_benchmarksets/GRCh38_HG002-T2TQ100v1.1-dipz2k_stvar-excluded/GRCh38_HG2-T2TQ100-V1.1_stvar_dipcall-z2k.benchmark.bed" name="Draft Benchmark Regions 20250117" visible="true"/>
+        <Track attributeKey="GRCh38_HG002-T2TQ100-V1.1_stvar.vcf.gz" clazz="org.broad.igv.variant.VariantTrack" displayMode="EXPANDED" featureVisibilityWindow="100000" fontSize="10" groupByStrand="false" id="https://giab-data.s3.amazonaws.com/defrabb_runs/20250117_v0.020_HG002Q100v1.1/results/draft_benchmarksets/GRCh38_HG002-T2TQ100v1.1-dipz2k_stvar-excluded/GRCh38_HG2-T2TQ100-V1.1_stvar_dipcall-z2k.vcf.gz" name="Draft Benchmark Vars 20250117" siteColorMode="ALLELE_FREQUENCY" visible="true"/>
+        <Track attributeKey="hg002_HiFi_GRCh38.vcf.gz" clazz="org.broad.igv.variant.VariantTrack" displayMode="EXPANDED" featureVisibilityWindow="100000" fontSize="10" groupByStrand="false" id="s3://giab-data/external_evaluations/20250117_v0.020_HG002Q100v1.1/evaluations/stvar/callsets/baylor-hifi/hg002_HiFi_GRCh38.vcf.gz" name="hg002_HiFi_GRCh38.vcf.gz" siteColorMode="ALLELE_FREQUENCY" visible="true"/>
+    </Panel>
+    <Panel height="61" name="Panel1702006408849" width="1513">
+        <Track attributeKey="GRCh38_HG2-T2TQ100-V1.1_dipcall-z2k.hap1.bam" clazz="org.broad.igv.sam.AlignmentTrack" color="185,185,185" displayMode="EXPANDED" experimentType="THIRD_GEN" fontSize="10" id="https://giab-data.s3.amazonaws.com/defrabb_runs/20250117_v0.020_HG002Q100v1.1/results/asm_varcalls/GRCh38_HG002-T2TQ100v1.1-dipz2k/GRCh38_HG2-T2TQ100-V1.1_dipcall-z2k.hap1.bam" name="HG002-T2TQ100-V1.1 Paternal" visible="true">
+            <RenderOptions/>
+        </Track>
+    </Panel>
+    <Panel height="61" name="Panel1702006445060" width="1513">
+        <Track attributeKey="HG2-T2TQ100-V1.1 Maternal" clazz="org.broad.igv.sam.AlignmentTrack" color="185,185,185" displayMode="EXPANDED" experimentType="THIRD_GEN" fontSize="10" id="https://giab-data.s3.amazonaws.com/defrabb_runs/20250117_v0.020_HG002Q100v1.1/results/asm_varcalls/GRCh38_HG002-T2TQ100v1.1-dipz2k/GRCh38_HG2-T2TQ100-V1.1_dipcall-z2k.hap2.bam" name="HG002-T2TQ100-V1.1 Maternal" visible="true">
+            <RenderOptions/>
+        </Track>
+    </Panel>
+    <Panel height="898" name="Panel1675706367786" width="1513">
+        <Track attributeKey="HG002_Element-LngInsert_34x_GRCh38-GIABv3.bam Coverage" autoScale="true" clazz="org.broad.igv.sam.CoverageTrack" fontSize="10" id="https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/data/AshkenazimTrio/HG002_NA24385_son/Element_AVITI_20240920/HG002_Element-LngInsert_34x_GRCh38-GIABv3.bam_coverage" name="HG002 Element Long Insert 34X Coverage" snpThreshold="0.15" visible="true">
+            <DataRange baseline="0.0" drawBaseline="true" flipAxis="false" maximum="57.0" minimum="0.0" type="LINEAR"/>
+        </Track>
+        <Track attributeKey="HG002_Element-LngInsert_34x_GRCh38-GIABv3.bam" clazz="org.broad.igv.sam.AlignmentTrack" color="185,185,185" displayMode="EXPANDED" experimentType="OTHER" fontSize="10" id="https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/data/AshkenazimTrio/HG002_NA24385_son/Element_AVITI_20240920/HG002_Element-LngInsert_34x_GRCh38-GIABv3.bam" name="HG002 Element Long Insert 34X" visible="true">
+            <RenderOptions/>
+        </Track>
+    </Panel>
+</Session>

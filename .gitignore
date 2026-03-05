@@ -1,0 +1,14 @@
+.DS_Store
+__pycache__/
+*.pyc
+
+_runs/
+_smoke_runs/
+
+venv/
+.venv/
+
+Manta-1.6.0_BNCH0000082_HG002_diploidSV.vcf.gz
+Manta-1.6.0_BNCH0000082_HG002_diploidSV.vcf.gz.tbi
+ucla-manta_sampled_variant_tbl.tsv
+ucla-manta_sampled_variant_tbl_smoke3.tsv
