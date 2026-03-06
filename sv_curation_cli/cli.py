@@ -48,6 +48,7 @@ REQUIRED_COLUMNS = [
 
 DECISIONS = {"benchmark_correct", "comparison_correct", "unsure"}
 PROFILE_PACBIO_CORE = "pacbio-core"
+CURATION_STATUS_SKIPPED = "skipped"
 
 TECH_PATTERNS = {
     "pacbio": [
@@ -200,6 +201,21 @@ def infer_index_uri(data_uri: str, resource_type: str) -> str | None:
             return normalized + ".crai"
         return normalized + ".crai"
     return None
+
+
+def set_case_curation_state(case: dict[str, Any], status: str, *, error: str | None, result: dict[str, Any] | None) -> None:
+    case["curation"]["status"] = status
+    case["curation"]["updated_at"] = iso_now()
+    case["curation"]["error"] = error
+    case["curation"]["result"] = result
+
+
+def curation_status_counts(cases: list[dict[str, Any]]) -> dict[str, int]:
+    return {
+        "complete": sum(1 for case in cases if case["curation"].get("status") == "complete"),
+        "failed": sum(1 for case in cases if case["curation"].get("status") == "failed"),
+        "skipped": sum(1 for case in cases if case["curation"].get("status") == CURATION_STATUS_SKIPPED),
+    }
 
 
 @dataclass
@@ -1241,10 +1257,12 @@ def cmd_curate(args: argparse.Namespace) -> int:
         required_paths, optional_paths, missing = collect_case_image_paths(case)
 
         if missing:
-            case["curation"]["status"] = "failed"
-            case["curation"]["updated_at"] = iso_now()
-            case["curation"]["error"] = "Missing required artifacts: " + ", ".join(missing)
-            case["curation"]["result"] = None
+            set_case_curation_state(
+                case,
+                CURATION_STATUS_SKIPPED,
+                error="Skipped curation due to missing required artifacts: " + ", ".join(missing),
+                result=None,
+            )
             continue
 
         try:
@@ -1261,26 +1279,24 @@ def cmd_curate(args: argparse.Namespace) -> int:
                     api_base=api_base,
                 )
 
-            case["curation"]["status"] = "complete"
-            case["curation"]["updated_at"] = iso_now()
-            case["curation"]["error"] = None
-            case["curation"]["result"] = build_case_curation_result(case, result, args.model, prompt_version="v1")
+            set_case_curation_state(
+                case,
+                "complete",
+                error=None,
+                result=build_case_curation_result(case, result, args.model, prompt_version="v1"),
+            )
         except Exception as exc:  # noqa: BLE001
-            case["curation"]["status"] = "failed"
-            case["curation"]["updated_at"] = iso_now()
-            case["curation"]["error"] = str(exc)
-            case["curation"]["result"] = None
+            set_case_curation_state(case, "failed", error=str(exc), result=None)
 
     save_cases(run_dir, cases)
 
-    complete = sum(1 for c in cases if c["curation"]["status"] == "complete")
-    failed = sum(1 for c in cases if c["curation"]["status"] == "failed")
+    counts = curation_status_counts(cases)
 
     run_doc["updated_at"] = iso_now()
     run_doc["state"]["curate"] = {
-        "status": "complete" if failed == 0 else "partial",
+        "status": "complete" if counts["failed"] == 0 else "partial",
         "completed_at": iso_now(),
-        "summary": {"total": len(cases), "complete": complete, "failed": failed},
+        "summary": {"total": len(cases), **counts},
     }
     save_run(run_dir, run_doc)
 
@@ -1328,10 +1344,12 @@ def cmd_curate_batch(args: argparse.Namespace) -> int:
         required_paths, optional_paths, missing = collect_case_image_paths(case)
         if missing:
             skipped_missing += 1
-            case["curation"]["status"] = "failed"
-            case["curation"]["updated_at"] = iso_now()
-            case["curation"]["error"] = "Missing required artifacts for batch curation: " + ", ".join(missing)
-            case["curation"]["result"] = None
+            set_case_curation_state(
+                case,
+                CURATION_STATUS_SKIPPED,
+                error="Skipped batch curation due to missing required artifacts: " + ", ".join(missing),
+                result=None,
+            )
             continue
 
         image_items: list[dict[str, Any]] = []
@@ -1494,35 +1512,30 @@ def cmd_ingest_batch_results(args: argparse.Namespace) -> int:
                         body = json.loads(body)
                     result = _extract_openai_json(body)
                     model_name = str(body.get("model", "")).strip() or args.model_fallback
-                    case["curation"]["status"] = "complete"
-                    case["curation"]["updated_at"] = iso_now()
-                    case["curation"]["error"] = None
-                    case["curation"]["result"] = build_case_curation_result(case, result, model_name, prompt_version="v1-batch")
+                    set_case_curation_state(
+                        case,
+                        "complete",
+                        error=None,
+                        result=build_case_curation_result(case, result, model_name, prompt_version="v1-batch"),
+                    )
                     applied += 1
                 else:
                     err = row.get("error")
                     err_text = json.dumps(err, ensure_ascii=False) if err else f"batch row failed: status={status_code}"
-                    case["curation"]["status"] = "failed"
-                    case["curation"]["updated_at"] = iso_now()
-                    case["curation"]["error"] = err_text
-                    case["curation"]["result"] = None
+                    set_case_curation_state(case, "failed", error=err_text, result=None)
                     failed += 1
             except Exception as exc:  # noqa: BLE001
-                case["curation"]["status"] = "failed"
-                case["curation"]["updated_at"] = iso_now()
-                case["curation"]["error"] = str(exc)
-                case["curation"]["result"] = None
+                set_case_curation_state(case, "failed", error=str(exc), result=None)
                 failed += 1
 
     save_cases(run_dir, cases)
-    complete_count = sum(1 for case in cases if case["curation"]["status"] == "complete")
-    failed_count = sum(1 for case in cases if case["curation"]["status"] == "failed")
+    counts = curation_status_counts(cases)
 
     run_doc["updated_at"] = iso_now()
     run_doc["state"]["curate"] = {
-        "status": "complete" if failed_count == 0 else "partial",
+        "status": "complete" if counts["failed"] == 0 else "partial",
         "completed_at": iso_now(),
-        "summary": {"total": len(cases), "complete": complete_count, "failed": failed_count},
+        "summary": {"total": len(cases), **counts},
     }
     run_doc["state"]["curate_batch"] = {
         **run_doc.get("state", {}).get("curate_batch", {}),
@@ -1637,6 +1650,7 @@ def build_audit(cases: list[dict[str, Any]]) -> dict[str, Any]:
         "render_failed": 0,
         "curation_complete": 0,
         "curation_failed": 0,
+        "curation_skipped": 0,
         "missing_required_artifacts": 0,
         "element_missing_cases": 0,
     }
@@ -1657,6 +1671,8 @@ def build_audit(cases: list[dict[str, Any]]) -> dict[str, Any]:
             summary["curation_complete"] += 1
         elif curation_status == "failed":
             summary["curation_failed"] += 1
+        elif curation_status == CURATION_STATUS_SKIPPED:
+            summary["curation_skipped"] += 1
 
         missing = []
         for key in ["ref_pacbio", "mat_pacbio", "pat_pacbio"]:
@@ -1670,12 +1686,13 @@ def build_audit(cases: list[dict[str, Any]]) -> dict[str, Any]:
         if case["evidence"]["evidence_flags"].get("element_missing"):
             summary["element_missing_cases"] += 1
 
-        if missing or curation_status == "failed":
+        if missing or curation_status in {"failed", CURATION_STATUS_SKIPPED}:
             details.append(
                 {
                     "case_id": case["case_id"],
                     "missing_required": missing,
                     "render_errors": case["evidence"]["render"].get("errors", []),
+                    "curation_status": curation_status,
                     "curation_error": case["curation"].get("error"),
                 }
             )

@@ -58,6 +58,7 @@ python3 curate_sv.py audit --run-id demo_run
 
 - Required input columns are validated at `import` time.
 - Required evidence for successful case rendering: `ref_pacbio`, `mat_pacbio`, `pat_pacbio`.
+- Cases missing required loci or rendered artifacts are marked `curation_status=skipped` and excluded from batch requests.
 - Optional `element_long` outputs are generated only when matching tracks are present.
 - If IGV rendering fails, optional `samtools tview` fallback text artifacts are attempted when configured.
 - `render` auto-detects IGV launcher from `CURATE_SV_IGV`, then `igv.sh`, then `igv` on `PATH`.
@@ -65,6 +66,23 @@ python3 curate_sv.py audit --run-id demo_run
 - Optional comparison callset files can be copied into run inputs via `--comparison-vcf` and `--comparison-vcf-index`.
 - Batch request files are stored under `batch/requests/`, and ingested outputs under `batch/results/`.
 - `curate-batch` supports `--image-mode data-url` (default) and `--image-mode url` with `--image-url-prefix`.
+
+## Current Status
+
+- As of March 6, 2026, the GRCh38 example session was tested against `ucla-manta_sampled_variant_tbl.tsv`.
+- The canonical run is `ucla_manta_20260305` under `_runs/`.
+- Rendering is operational for the current PacBio workflow.
+- `37` cases rendered successfully with `ref`, `mat`, and `pat` PacBio snapshots.
+- `3` cases were skipped because paternal coordinates were missing in the sampled TSV (`pat_chr/pat_start/pat_end = NA`).
+- Batch request generation is operational for the renderable subset.
+- `latest_requests.jsonl` contains `37` requests for the current run.
+- Current AI curation quality is not yet acceptable.
+- The batch execution path works, but the resulting decisions are not reliable enough for use as curation output.
+- The most likely gap is evidence packaging and prompting, especially making the model use `mat` and `pat` alignments explicitly rather than treating the evidence as mostly reference-only context.
+
+## Next Steps
+
+- See `NEXT_STEPS.md` for the follow-on implementation plan before relying on model decisions from this workflow.
 
 ## Tests
 

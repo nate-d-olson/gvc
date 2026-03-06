@@ -12,7 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from sv_curation_cli.cli import main, read_json, read_jsonl
+from sv_curation_cli.cli import build_audit, main, read_json, read_jsonl
 
 
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -70,7 +70,7 @@ class CliTestCase(unittest.TestCase):
     def tearDown(self) -> None:
         self.tmp.cleanup()
 
-    def _import_run(self, run_id: str, session_fixture: str) -> Path:
+    def _import_run_with_tsv(self, run_id: str, session_fixture: str, tsv_path: Path) -> Path:
         code = main(
             [
                 "--runs-dir",
@@ -79,7 +79,7 @@ class CliTestCase(unittest.TestCase):
                 "--run-id",
                 run_id,
                 "--sampled-tsv",
-                str(FIXTURES / "sample_sv.tsv"),
+                str(tsv_path),
                 "--ref-session",
                 str(FIXTURES / session_fixture),
                 "--mat-session",
@@ -90,6 +90,9 @@ class CliTestCase(unittest.TestCase):
         )
         self.assertEqual(code, 0)
         return self.runs_dir / run_id
+
+    def _import_run(self, run_id: str, session_fixture: str) -> Path:
+        return self._import_run_with_tsv(run_id, session_fixture, FIXTURES / "sample_sv.tsv")
 
     def test_import_rejects_missing_columns(self) -> None:
         bad_tsv = self.tmpdir / "bad.tsv"
@@ -347,6 +350,66 @@ class CliTestCase(unittest.TestCase):
         msgs = first["body"]["messages"]
         self.assertEqual(msgs[0]["role"], "system")
         self.assertEqual(msgs[1]["role"], "user")
+
+    def test_curate_batch_skips_missing_required_artifacts(self) -> None:
+        missing_pat_tsv = self.tmpdir / "missing_pat.tsv"
+        missing_pat_tsv.write_text(
+            (
+                "unique_to\tTR_anno\tsv_cat\tCHROM\tPOS\tEND\tSVLEN\tSVTYPE\tINFO\tGRCh38_chr\tGRCh38_start\tGRCh38_end\t"
+                "mat_chr\tmat_start\tmat_end\tpat_chr\tpat_start\tpat_end\n"
+                "benchmark\tnonTR\tDEL\tchr1\t1000\t1200\t-200\tDEL\tSVTYPE=DEL;SVLEN=-200\tchr1\t999\t1200\tchr1\t2000\t2200\tNA\tNA\tNA\n"
+                "comparison\tnonTR\tINS\tchr2\t5000\t5200\t200\tINS\tSVTYPE=INS;SVLEN=200\tchr2\t4999\t5200\tchr2\t7000\t7200\tchr2\t8000\t8200\n"
+            ),
+            encoding="utf-8",
+        )
+        run_dir = self._import_run_with_tsv("batch_skip_missing", "sample_session_with_element.xml", missing_pat_tsv)
+
+        code = main(
+            [
+                "--runs-dir",
+                str(self.runs_dir),
+                "render",
+                "--run-id",
+                "batch_skip_missing",
+                "--profile",
+                "pacbio-core",
+                "--workers",
+                "2",
+                "--igv-cmd",
+                str(self.fake_igv),
+            ]
+        )
+        self.assertEqual(code, 0)
+
+        code = main(
+            [
+                "--runs-dir",
+                str(self.runs_dir),
+                "curate-batch",
+                "--run-id",
+                "batch_skip_missing",
+                "--model",
+                "gpt-4.1",
+                "--image-mode",
+                "data-url",
+            ]
+        )
+        self.assertEqual(code, 0)
+
+        run_doc = read_json(run_dir / "run.json")
+        self.assertEqual(run_doc["state"]["curate_batch"]["status"], "prepared")
+        self.assertEqual(run_doc["state"]["curate_batch"]["request_count"], 1)
+        self.assertEqual(run_doc["state"]["curate_batch"]["skipped_missing_artifacts"], 1)
+
+        cases = read_jsonl(run_dir / "state" / "cases.jsonl")
+        self.assertEqual(cases[0]["curation"]["status"], "skipped")
+        self.assertIn("Skipped batch curation", cases[0]["curation"]["error"])
+        self.assertEqual(cases[1]["curation"]["status"], "pending")
+
+        report = build_audit(cases)
+        self.assertEqual(report["summary"]["curation_failed"], 0)
+        self.assertEqual(report["summary"]["curation_skipped"], 1)
+        self.assertEqual(report["details"][0]["curation_status"], "skipped")
 
     def test_ingest_batch_results_updates_cases(self) -> None:
         run_dir = self._import_run("batch_ingest", "sample_session_with_element.xml")
