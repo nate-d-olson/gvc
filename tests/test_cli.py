@@ -2,11 +2,14 @@ from __future__ import annotations
 
 import json
 import os
+import signal
+import subprocess
 import tempfile
 import time
 import unittest
 from pathlib import Path
 import sys
+from xml.etree import ElementTree as ET
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -65,6 +68,7 @@ import json
 import os
 import pathlib
 import sys
+import time
 
 args = sys.argv[1:]
 output_path = None
@@ -95,6 +99,18 @@ if schema_path is None or not schema_path.exists():
     print('missing schema path', file=sys.stderr)
     sys.exit(3)
 
+sleep_sec = float(os.getenv('FAKE_CODEX_SLEEP_SEC', '0') or '0')
+if sleep_sec > 0:
+    time.sleep(sleep_sec)
+
+fail_once_file = os.getenv('FAKE_CODEX_FAIL_ONCE_FILE')
+if fail_once_file:
+    marker = pathlib.Path(fail_once_file)
+    if not marker.exists():
+        marker.write_text('failed-once', encoding='utf-8')
+        print('intentional fail-once', file=sys.stderr)
+        sys.exit(9)
+
 result = {
     'decision': 'benchmark_correct',
     'rationale_text': 'Mock Codex rationale grounded in the labeled evidence bundle for this test case.',
@@ -120,6 +136,12 @@ sys.exit(0)
         encoding="utf-8",
     )
     script_path.chmod(0o755)
+
+
+def write_session_with_genome(src_path: Path, dst_path: Path, genome: str) -> None:
+    root = ET.parse(src_path).getroot()
+    root.attrib["genome"] = genome
+    ET.ElementTree(root).write(dst_path, encoding="utf-8", xml_declaration=False)
 
 
 class CliTestCase(unittest.TestCase):
@@ -217,6 +239,136 @@ class CliTestCase(unittest.TestCase):
         )
         self.assertEqual(code, 2)
 
+    def test_import_rejects_assembly_loci_with_hg38_mat_pat_sessions(self) -> None:
+        assembly_tsv = self.tmpdir / "assembly.tsv"
+        assembly_tsv.write_text(
+            (
+                "unique_to\tTR_anno\tsv_cat\tCHROM\tPOS\tEND\tSVLEN\tSVTYPE\tINFO\tGRCh38_chr\tGRCh38_start\tGRCh38_end\t"
+                "mat_chr\tmat_start\tmat_end\tpat_chr\tpat_start\tpat_end\n"
+                "comparison\tnonTR\tINS\tchr1\t1000\t1200\t200\tINS\tSVTYPE=INS;SVLEN=200\tchr1\t999\t1200\t"
+                "chr1_MATERNAL\t2000\t2200\tchr1_PATERNAL\t3000\t3200\n"
+            ),
+            encoding="utf-8",
+        )
+
+        code = main(
+            [
+                "--runs-dir",
+                str(self.runs_dir),
+                "import",
+                "--run-id",
+                "assembly_bad",
+                "--sampled-tsv",
+                str(assembly_tsv),
+                "--ref-session",
+                str(FIXTURES / "sample_session_pacbio_only.xml"),
+                "--mat-session",
+                str(FIXTURES / "sample_session_pacbio_only.xml"),
+                "--pat-session",
+                str(FIXTURES / "sample_session_pacbio_only.xml"),
+            ]
+        )
+        self.assertEqual(code, 2)
+
+    def test_import_allows_shared_assembly_session_for_mat_and_pat(self) -> None:
+        assembly_tsv = self.tmpdir / "assembly_shared.tsv"
+        assembly_tsv.write_text(
+            (
+                "unique_to\tTR_anno\tsv_cat\tCHROM\tPOS\tEND\tSVLEN\tSVTYPE\tINFO\tGRCh38_chr\tGRCh38_start\tGRCh38_end\t"
+                "mat_chr\tmat_start\tmat_end\tpat_chr\tpat_start\tpat_end\n"
+                "comparison\tnonTR\tINS\tchr1\t1000\t1200\t200\tINS\tSVTYPE=INS;SVLEN=200\tchr1\t999\t1200\t"
+                "chr1_MATERNAL\t2000\t2200\tchr1_PATERNAL\t3000\t3200\n"
+            ),
+            encoding="utf-8",
+        )
+        shared_session = self.tmpdir / "shared_assembly_session.xml"
+        write_session_with_genome(
+            FIXTURES / "sample_session_pacbio_only.xml",
+            shared_session,
+            "https://s3-us-west-2.amazonaws.com/human-pangenomics/T2T/HG002/assemblies/hg002v1.1.fasta.gz",
+        )
+
+        code = main(
+            [
+                "--runs-dir",
+                str(self.runs_dir),
+                "import",
+                "--run-id",
+                "assembly_shared",
+                "--sampled-tsv",
+                str(assembly_tsv),
+                "--ref-session",
+                str(FIXTURES / "sample_session_pacbio_only.xml"),
+                "--mat-session",
+                str(shared_session),
+                "--pat-session",
+                str(shared_session),
+            ]
+        )
+        self.assertEqual(code, 0)
+
+    def test_render_uses_view_specific_session_genomes_for_mat_and_pat(self) -> None:
+        assembly_tsv = self.tmpdir / "assembly_ok.tsv"
+        assembly_tsv.write_text(
+            (
+                "unique_to\tTR_anno\tsv_cat\tCHROM\tPOS\tEND\tSVLEN\tSVTYPE\tINFO\tGRCh38_chr\tGRCh38_start\tGRCh38_end\t"
+                "mat_chr\tmat_start\tmat_end\tpat_chr\tpat_start\tpat_end\n"
+                "comparison\tnonTR\tINS\tchr1\t1000\t1200\t200\tINS\tSVTYPE=INS;SVLEN=200\tchr1\t999\t1200\t"
+                "chr1_MATERNAL\t2000\t2200\tchr1_PATERNAL\t3000\t3200\n"
+            ),
+            encoding="utf-8",
+        )
+        mat_session = self.tmpdir / "mat_session.xml"
+        pat_session = self.tmpdir / "pat_session.xml"
+        write_session_with_genome(FIXTURES / "sample_session_pacbio_only.xml", mat_session, "hg002v1.1.mat_Y_EBV_MT")
+        write_session_with_genome(FIXTURES / "sample_session_pacbio_only.xml", pat_session, "hg002v1.1.pat_X_EBV_MT")
+
+        code = main(
+            [
+                "--runs-dir",
+                str(self.runs_dir),
+                "import",
+                "--run-id",
+                "assembly_good",
+                "--sampled-tsv",
+                str(assembly_tsv),
+                "--ref-session",
+                str(FIXTURES / "sample_session_pacbio_only.xml"),
+                "--mat-session",
+                str(mat_session),
+                "--pat-session",
+                str(pat_session),
+            ]
+        )
+        self.assertEqual(code, 0)
+
+        run_dir = self.runs_dir / "assembly_good"
+        code = main(
+            [
+                "--runs-dir",
+                str(self.runs_dir),
+                "render",
+                "--run-id",
+                "assembly_good",
+                "--profile",
+                "pacbio-core",
+                "--workers",
+                "2",
+                "--igv-cmd",
+                str(self.fake_igv),
+            ]
+        )
+        self.assertEqual(code, 0)
+
+        mat_batch = (run_dir / "artifacts" / "batch_scripts" / "mat_pacbio.batch.txt").read_text(encoding="utf-8")
+        pat_batch = (run_dir / "artifacts" / "batch_scripts" / "pat_pacbio.batch.txt").read_text(encoding="utf-8")
+        self.assertIn("genome hg002v1.1.mat_Y_EBV_MT", mat_batch)
+        self.assertIn("goto chr1_MATERNAL:2001-2200", mat_batch)
+        self.assertNotIn("genome hg38", mat_batch)
+        self.assertIn("genome hg002v1.1.pat_X_EBV_MT", pat_batch)
+        self.assertIn("goto chr1_PATERNAL:3001-3200", pat_batch)
+        self.assertNotIn("genome hg38", pat_batch)
+
     def test_render_pacbio_core_creates_required_snapshots(self) -> None:
         run_dir = self._import_run("render_ok", "sample_session_with_element.xml")
 
@@ -274,6 +426,43 @@ class CliTestCase(unittest.TestCase):
         for case in cases:
             self.assertEqual(case["evidence"]["render"]["status"], "complete")
             self.assertTrue(case["evidence"]["evidence_flags"]["element_missing"])
+
+    def test_render_tech_evidence_only_drops_variant_and_context_tracks(self) -> None:
+        run_dir = self._import_run("tech_evidence_only", "sample_session_manifest.xml")
+
+        code = main(
+            [
+                "--runs-dir",
+                str(self.runs_dir),
+                "render",
+                "--run-id",
+                "tech_evidence_only",
+                "--profile",
+                "pacbio-core",
+                "--workers",
+                "2",
+                "--igv-cmd",
+                str(self.fake_igv),
+                "--tech-evidence-only",
+            ]
+        )
+        self.assertEqual(code, 0)
+
+        root = ET.parse(run_dir / "derived_sessions" / "ref_pacbio.xml").getroot()
+        tracks = root.findall("./Panel/Track")
+        classes = {track.attrib.get("clazz", "") for track in tracks}
+        self.assertIn("org.broad.igv.sam.AlignmentTrack", classes)
+        self.assertIn("org.broad.igv.sam.CoverageTrack", classes)
+        self.assertIn("org.broad.igv.track.SequenceTrack", classes)
+        self.assertTrue(all("VariantTrack" not in clazz for clazz in classes))
+        self.assertTrue(all("FeatureTrack" not in clazz for clazz in classes))
+        self.assertTrue(root.findall("Panel"))
+        self.assertTrue(all(panel.findall("Track") for panel in root.findall("Panel")))
+        self.assertIsNone(root.find("PanelLayout"))
+
+        run_doc = read_json(run_dir / "run.json")
+        render_summary = run_doc["state"]["render"]["summary"]
+        self.assertEqual(render_summary["track_mode"], "tech_evidence_only")
 
     def test_render_uses_session_manifest_blueprints_when_present(self) -> None:
         manifest_path = ROOT / "docs" / "hg002_q100_sources.draft.yaml"
@@ -343,6 +532,9 @@ class CliTestCase(unittest.TestCase):
         render_summary = updated_run_doc["state"]["render"]["summary"]
         self.assertEqual(render_summary["manifest_blueprints"]["pacbio"], "stvar_pacbio_grch38")
         self.assertEqual(render_summary["manifest_blueprints"]["element_long"], "stvar_element_long_grch38")
+        self.assertEqual(render_summary["artifact_blueprints"]["ref_pacbio"], "stvar_pacbio_grch38")
+        self.assertEqual(render_summary["artifact_blueprints"]["mat_pacbio"], "stvar_pacbio_grch38")
+        self.assertEqual(render_summary["artifact_blueprints"]["pat_element_long"], "stvar_element_long_grch38")
 
     def test_curate_dry_run_and_export(self) -> None:
         run_dir = self._import_run("dryrun", "sample_session_with_element.xml")
@@ -466,6 +658,336 @@ class CliTestCase(unittest.TestCase):
         self.assertIn("artifact_key=ref_pacbio", logged["prompt"])
         self.assertIn("artifact_key=mat_pacbio", logged["prompt"])
         self.assertIn("artifact_key=pat_pacbio", logged["prompt"])
+
+    def test_curate_max_cases_stops_after_one_dry_run_case(self) -> None:
+        run_dir = self._import_run("curate_max_cases", "sample_session_with_element.xml")
+
+        code = main(
+            [
+                "--runs-dir",
+                str(self.runs_dir),
+                "render",
+                "--run-id",
+                "curate_max_cases",
+                "--profile",
+                "pacbio-core",
+                "--workers",
+                "2",
+                "--igv-cmd",
+                str(self.fake_igv),
+            ]
+        )
+        self.assertEqual(code, 0)
+
+        code = main(
+            [
+                "--runs-dir",
+                str(self.runs_dir),
+                "curate",
+                "--run-id",
+                "curate_max_cases",
+                "--model",
+                "gpt-4.1",
+                "--dry-run",
+                "--max-cases",
+                "1",
+            ]
+        )
+        self.assertEqual(code, 0)
+
+        cases = read_jsonl(run_dir / "state" / "cases.jsonl")
+        self.assertEqual(sum(1 for case in cases if case["curation"]["status"] == "complete"), 1)
+        self.assertEqual(sum(1 for case in cases if case["curation"]["status"] == "pending"), 1)
+
+        curate_state = read_json(run_dir / "run.json")["state"]["curate"]
+        self.assertEqual(curate_state["status"], "partial")
+        self.assertEqual(curate_state["summary"]["max_cases"], 1)
+        self.assertEqual(curate_state["summary"]["attempted_this_run"], 1)
+        self.assertEqual(curate_state["summary"]["skipped_complete"], 0)
+        self.assertEqual(curate_state["summary"]["remaining_eligible"], 1)
+        self.assertEqual(curate_state["summary"]["stopped_reason"], "max_cases")
+
+    def test_curate_resume_after_capped_run_skips_completed_cases(self) -> None:
+        run_dir = self._import_run("curate_resume", "sample_session_with_element.xml")
+
+        code = main(
+            [
+                "--runs-dir",
+                str(self.runs_dir),
+                "render",
+                "--run-id",
+                "curate_resume",
+                "--profile",
+                "pacbio-core",
+                "--workers",
+                "2",
+                "--igv-cmd",
+                str(self.fake_igv),
+            ]
+        )
+        self.assertEqual(code, 0)
+
+        code = main(
+            [
+                "--runs-dir",
+                str(self.runs_dir),
+                "curate",
+                "--run-id",
+                "curate_resume",
+                "--model",
+                "gpt-4.1",
+                "--dry-run",
+                "--max-cases",
+                "1",
+            ]
+        )
+        self.assertEqual(code, 0)
+
+        code = main(
+            [
+                "--runs-dir",
+                str(self.runs_dir),
+                "curate",
+                "--run-id",
+                "curate_resume",
+                "--model",
+                "gpt-4.1",
+                "--dry-run",
+            ]
+        )
+        self.assertEqual(code, 0)
+
+        cases = read_jsonl(run_dir / "state" / "cases.jsonl")
+        self.assertTrue(all(case["curation"]["status"] == "complete" for case in cases))
+
+        curate_state = read_json(run_dir / "run.json")["state"]["curate"]
+        self.assertEqual(curate_state["status"], "complete")
+        self.assertEqual(curate_state["summary"]["attempted_this_run"], 1)
+        self.assertEqual(curate_state["summary"]["skipped_complete"], 1)
+        self.assertEqual(curate_state["summary"]["remaining_eligible"], 0)
+        self.assertNotIn("stopped_reason", curate_state["summary"])
+
+    def test_curate_missing_artifacts_do_not_consume_max_cases(self) -> None:
+        missing_pat_tsv = self.tmpdir / "curate_missing_pat.tsv"
+        missing_pat_tsv.write_text(
+            (
+                "unique_to\tTR_anno\tsv_cat\tCHROM\tPOS\tEND\tSVLEN\tSVTYPE\tINFO\tGRCh38_chr\tGRCh38_start\tGRCh38_end\t"
+                "mat_chr\tmat_start\tmat_end\tpat_chr\tpat_start\tpat_end\n"
+                "benchmark\tnonTR\tDEL\tchr1\t1000\t1200\t-200\tDEL\tSVTYPE=DEL;SVLEN=-200\tchr1\t999\t1200\tchr1\t2000\t2200\tNA\tNA\tNA\n"
+                "comparison\tnonTR\tINS\tchr2\t5000\t5200\t200\tINS\tSVTYPE=INS;SVLEN=200\tchr2\t4999\t5200\tchr2\t7000\t7200\tchr2\t8000\t8200\n"
+            ),
+            encoding="utf-8",
+        )
+        run_dir = self._import_run_with_tsv("curate_skip_missing", "sample_session_with_element.xml", missing_pat_tsv)
+
+        code = main(
+            [
+                "--runs-dir",
+                str(self.runs_dir),
+                "render",
+                "--run-id",
+                "curate_skip_missing",
+                "--profile",
+                "pacbio-core",
+                "--workers",
+                "2",
+                "--igv-cmd",
+                str(self.fake_igv),
+            ]
+        )
+        self.assertEqual(code, 0)
+
+        code = main(
+            [
+                "--runs-dir",
+                str(self.runs_dir),
+                "curate",
+                "--run-id",
+                "curate_skip_missing",
+                "--model",
+                "gpt-4.1",
+                "--dry-run",
+                "--max-cases",
+                "1",
+            ]
+        )
+        self.assertEqual(code, 0)
+
+        cases = read_jsonl(run_dir / "state" / "cases.jsonl")
+        self.assertEqual(cases[0]["curation"]["status"], "skipped")
+        self.assertEqual(cases[1]["curation"]["status"], "complete")
+
+        curate_state = read_json(run_dir / "run.json")["state"]["curate"]
+        self.assertEqual(curate_state["status"], "complete")
+        self.assertEqual(curate_state["summary"]["attempted_this_run"], 1)
+        self.assertEqual(curate_state["summary"]["remaining_eligible"], 0)
+        self.assertNotIn("stopped_reason", curate_state["summary"])
+
+    def test_curate_retries_failed_cases_by_default(self) -> None:
+        run_dir = self._import_run("curate_retry_failed", "sample_session_pacbio_only.xml")
+
+        code = main(
+            [
+                "--runs-dir",
+                str(self.runs_dir),
+                "render",
+                "--run-id",
+                "curate_retry_failed",
+                "--profile",
+                "pacbio-core",
+                "--workers",
+                "2",
+                "--igv-cmd",
+                str(self.fake_igv),
+            ]
+        )
+        self.assertEqual(code, 0)
+
+        fail_once_file = self.tmpdir / "fake_codex_fail_once.marker"
+        prior_api_key = os.environ.pop("OPENAI_API_KEY", None)
+        os.environ["FAKE_CODEX_FAIL_ONCE_FILE"] = str(fail_once_file)
+        try:
+            code = main(
+                [
+                    "--runs-dir",
+                    str(self.runs_dir),
+                    "curate",
+                    "--run-id",
+                    "curate_retry_failed",
+                    "--model",
+                    "gpt-5-codex",
+                    "--backend",
+                    "codex-cli",
+                    "--codex-cmd",
+                    str(self.fake_codex),
+                ]
+            )
+            self.assertEqual(code, 0)
+
+            cases = read_jsonl(run_dir / "state" / "cases.jsonl")
+            self.assertEqual(cases[0]["curation"]["status"], "failed")
+            self.assertEqual(cases[1]["curation"]["status"], "complete")
+
+            first_state = read_json(run_dir / "run.json")["state"]["curate"]
+            self.assertEqual(first_state["status"], "partial")
+            self.assertEqual(first_state["summary"]["attempted_this_run"], 2)
+            self.assertEqual(first_state["summary"]["failed"], 1)
+
+            code = main(
+                [
+                    "--runs-dir",
+                    str(self.runs_dir),
+                    "curate",
+                    "--run-id",
+                    "curate_retry_failed",
+                    "--model",
+                    "gpt-5-codex",
+                    "--backend",
+                    "codex-cli",
+                    "--codex-cmd",
+                    str(self.fake_codex),
+                ]
+            )
+        finally:
+            os.environ.pop("FAKE_CODEX_FAIL_ONCE_FILE", None)
+            if prior_api_key is not None:
+                os.environ["OPENAI_API_KEY"] = prior_api_key
+        self.assertEqual(code, 0)
+
+        cases = read_jsonl(run_dir / "state" / "cases.jsonl")
+        self.assertTrue(all(case["curation"]["status"] == "complete" for case in cases))
+
+        curate_state = read_json(run_dir / "run.json")["state"]["curate"]
+        self.assertEqual(curate_state["status"], "complete")
+        self.assertEqual(curate_state["summary"]["attempted_this_run"], 1)
+        self.assertEqual(curate_state["summary"]["skipped_complete"], 1)
+        self.assertEqual(curate_state["summary"]["failed"], 0)
+        self.assertEqual(curate_state["summary"]["remaining_eligible"], 0)
+
+    def test_curate_persists_mid_run_checkpoint_and_interrupt_state(self) -> None:
+        run_dir = self._import_run("curate_interrupt", "sample_session_pacbio_only.xml")
+
+        code = main(
+            [
+                "--runs-dir",
+                str(self.runs_dir),
+                "render",
+                "--run-id",
+                "curate_interrupt",
+                "--profile",
+                "pacbio-core",
+                "--workers",
+                "2",
+                "--igv-cmd",
+                str(self.fake_igv),
+            ]
+        )
+        self.assertEqual(code, 0)
+
+        env = os.environ.copy()
+        env.pop("OPENAI_API_KEY", None)
+        env["FAKE_CODEX_SLEEP_SEC"] = "1.5"
+        proc = subprocess.Popen(
+            [
+                sys.executable,
+                str(ROOT / "curate_sv.py"),
+                "--runs-dir",
+                str(self.runs_dir),
+                "curate",
+                "--run-id",
+                "curate_interrupt",
+                "--model",
+                "gpt-5-codex",
+                "--backend",
+                "codex-cli",
+                "--codex-cmd",
+                str(self.fake_codex),
+            ],
+            cwd=str(ROOT),
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+
+        run_json_path = run_dir / "run.json"
+        cases_path = run_dir / "state" / "cases.jsonl"
+        saw_mid_run_checkpoint = False
+        deadline = time.time() + 15
+        while time.time() < deadline:
+            if proc.poll() is not None:
+                break
+            run_doc = read_json(run_json_path)
+            curate_state = run_doc.get("state", {}).get("curate", {})
+            cases = read_jsonl(cases_path)
+            if (
+                curate_state.get("status") == "running"
+                and any(case["curation"]["status"] == "complete" for case in cases)
+                and curate_state.get("summary", {}).get("attempted_this_run", 0) >= 1
+            ):
+                saw_mid_run_checkpoint = True
+                break
+            time.sleep(0.1)
+
+        try:
+            self.assertTrue(saw_mid_run_checkpoint)
+            proc.send_signal(signal.SIGINT)
+            stdout, stderr = proc.communicate(timeout=15)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            stdout, stderr = proc.communicate()
+            self.fail(f"curate subprocess did not exit after SIGINT: stdout={stdout} stderr={stderr}")
+
+        self.assertNotEqual(proc.returncode, 0)
+
+        curate_state = read_json(run_json_path)["state"]["curate"]
+        self.assertEqual(curate_state["status"], "partial")
+        self.assertEqual(curate_state["summary"]["stopped_reason"], "interrupted")
+        self.assertGreaterEqual(curate_state["summary"]["attempted_this_run"], 1)
+
+        cases = read_jsonl(cases_path)
+        self.assertEqual(sum(1 for case in cases if case["curation"]["status"] == "complete"), 1)
+        self.assertEqual(sum(1 for case in cases if case["curation"]["status"] == "pending"), 1)
 
     def test_render_resume_skips_existing_without_force(self) -> None:
         run_dir = self._import_run("resume", "sample_session_with_element.xml")
@@ -619,6 +1141,103 @@ class CliTestCase(unittest.TestCase):
         label_texts = [item["text"] for item in content if item["type"] == "text"][1:]
         self.assertTrue(any("blueprint=stvar_pacbio_grch38" in text for text in label_texts))
         self.assertTrue(any("blueprint=stvar_element_long_grch38" in text for text in label_texts))
+
+    def test_curate_batch_limits_blueprint_labels_to_manifest_filtered_artifacts(self) -> None:
+        manifest_path = ROOT / "docs" / "hg002_q100_sources.draft.yaml"
+        assembly_tsv = self.tmpdir / "assembly_manifest.tsv"
+        assembly_tsv.write_text(
+            (
+                "unique_to\tTR_anno\tsv_cat\tCHROM\tPOS\tEND\tSVLEN\tSVTYPE\tINFO\tGRCh38_chr\tGRCh38_start\tGRCh38_end\t"
+                "mat_chr\tmat_start\tmat_end\tpat_chr\tpat_start\tpat_end\n"
+                "comparison\tnonTR\tINS\tchr1\t1000\t1200\t200\tINS\tSVTYPE=INS;SVLEN=200\tchr1\t999\t1200\t"
+                "chr1_MATERNAL\t2000\t2200\tchr1_PATERNAL\t3000\t3200\n"
+            ),
+            encoding="utf-8",
+        )
+        shared_assembly_session = self.tmpdir / "shared_assembly_manifest.xml"
+        write_session_with_genome(
+            FIXTURES / "sample_session_manifest.xml",
+            shared_assembly_session,
+            "https://s3-us-west-2.amazonaws.com/human-pangenomics/T2T/HG002/assemblies/hg002v1.1.fasta.gz",
+        )
+
+        code = main(
+            [
+                "--runs-dir",
+                str(self.runs_dir),
+                "import",
+                "--run-id",
+                "batch_manifest_mixed",
+                "--sampled-tsv",
+                str(assembly_tsv),
+                "--ref-session",
+                str(FIXTURES / "sample_session_manifest.xml"),
+                "--mat-session",
+                str(shared_assembly_session),
+                "--pat-session",
+                str(shared_assembly_session),
+                "--session-manifest",
+                str(manifest_path),
+            ]
+        )
+        self.assertEqual(code, 0)
+
+        run_dir = self.runs_dir / "batch_manifest_mixed"
+        code = main(
+            [
+                "--runs-dir",
+                str(self.runs_dir),
+                "render",
+                "--run-id",
+                "batch_manifest_mixed",
+                "--profile",
+                "pacbio-core",
+                "--include-element-long",
+                "--workers",
+                "2",
+                "--igv-cmd",
+                str(self.fake_igv),
+            ]
+        )
+        self.assertEqual(code, 0)
+
+        render_summary = read_json(run_dir / "run.json")["state"]["render"]["summary"]
+        self.assertEqual(render_summary["artifact_blueprints"]["ref_pacbio"], "stvar_pacbio_grch38")
+        self.assertNotIn("mat_pacbio", render_summary["artifact_blueprints"])
+        self.assertNotIn("pat_pacbio", render_summary["artifact_blueprints"])
+
+        code = main(
+            [
+                "--runs-dir",
+                str(self.runs_dir),
+                "curate-batch",
+                "--run-id",
+                "batch_manifest_mixed",
+                "--model",
+                "gpt-4.1",
+                "--image-mode",
+                "data-url",
+            ]
+        )
+        self.assertEqual(code, 0)
+
+        run_doc = read_json(run_dir / "run.json")
+        request_file = Path(run_doc["state"]["curate_batch"]["request_file"])
+        first = json.loads(request_file.read_text(encoding="utf-8").splitlines()[0])
+        content = first["body"]["messages"][1]["content"]
+        payload = json.loads(content[0]["text"])
+        evidence_panels = {item["artifact_key"]: item for item in payload["evidence_panels"]}
+        self.assertEqual(evidence_panels["ref_pacbio"]["blueprint_id"], "stvar_pacbio_grch38")
+        self.assertIsNone(evidence_panels["mat_pacbio"]["blueprint_id"])
+        self.assertIsNone(evidence_panels["pat_pacbio"]["blueprint_id"])
+
+        label_texts = [item["text"] for item in content if item["type"] == "text"][1:]
+        ref_label = next(text for text in label_texts if "artifact_key=ref_pacbio" in text)
+        mat_label = next(text for text in label_texts if "artifact_key=mat_pacbio" in text)
+        pat_label = next(text for text in label_texts if "artifact_key=pat_pacbio" in text)
+        self.assertIn("blueprint=stvar_pacbio_grch38", ref_label)
+        self.assertNotIn("blueprint=", mat_label)
+        self.assertNotIn("blueprint=", pat_label)
 
     def test_curate_batch_skips_missing_required_artifacts(self) -> None:
         missing_pat_tsv = self.tmpdir / "missing_pat.tsv"

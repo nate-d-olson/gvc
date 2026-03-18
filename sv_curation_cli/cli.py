@@ -304,6 +304,10 @@ def manifest_blueprints_for_render(profile: str, techs: list[str], manifest: dic
     return selected
 
 
+def artifact_key_for(view: str, tech: str) -> str:
+    return f"{view}_{tech}"
+
+
 def set_case_curation_state(case: dict[str, Any], status: str, *, error: str | None, result: dict[str, Any] | None) -> None:
     case["curation"]["status"] = status
     case["curation"]["updated_at"] = iso_now()
@@ -319,10 +323,160 @@ def curation_status_counts(cases: list[dict[str, Any]]) -> dict[str, int]:
     }
 
 
+def count_curate_remaining_eligible_cases(
+    cases: list[dict[str, Any]],
+    *,
+    force: bool,
+    blueprint_by_artifact: dict[str, str] | None = None,
+    blueprint_by_tech: dict[str, str] | None = None,
+) -> int:
+    remaining = 0
+    for case in cases:
+        if case["curation"]["status"] == "complete" and not force:
+            continue
+        _, _, missing = collect_case_evidence(case, blueprint_by_artifact, blueprint_by_tech)
+        if missing:
+            continue
+        remaining += 1
+    return remaining
+
+
+def build_curate_summary(
+    cases: list[dict[str, Any]],
+    *,
+    force: bool,
+    blueprint_by_artifact: dict[str, str] | None,
+    blueprint_by_tech: dict[str, str] | None,
+    max_cases: int,
+    attempted_this_run: int,
+    skipped_complete: int,
+    stopped_reason: str | None,
+) -> dict[str, Any]:
+    summary = {
+        "total": len(cases),
+        **curation_status_counts(cases),
+        "max_cases": max_cases,
+        "attempted_this_run": attempted_this_run,
+        "skipped_complete": skipped_complete,
+        "remaining_eligible": count_curate_remaining_eligible_cases(
+            cases,
+            force=force,
+            blueprint_by_artifact=blueprint_by_artifact,
+            blueprint_by_tech=blueprint_by_tech,
+        ),
+    }
+    if stopped_reason is not None:
+        summary["stopped_reason"] = stopped_reason
+    return summary
+
+
+def persist_curate_checkpoint(
+    run_dir: Path,
+    run_doc: dict[str, Any],
+    cases: list[dict[str, Any]],
+    *,
+    status: str,
+    backend: str,
+    prompt_version: str,
+    model: str,
+    force: bool,
+    blueprint_by_artifact: dict[str, str] | None,
+    blueprint_by_tech: dict[str, str] | None,
+    started_at: str,
+    max_cases: int,
+    attempted_this_run: int,
+    skipped_complete: int,
+    stopped_reason: str | None,
+    completed_at: str | None = None,
+) -> dict[str, Any]:
+    save_cases(run_dir, cases)
+
+    curate_state: dict[str, Any] = {
+        "status": status,
+        "started_at": started_at,
+        "updated_at": iso_now(),
+        "backend": backend,
+        "prompt_version": prompt_version,
+        "model": model,
+        "summary": build_curate_summary(
+            cases,
+            force=force,
+            blueprint_by_artifact=blueprint_by_artifact,
+            blueprint_by_tech=blueprint_by_tech,
+            max_cases=max_cases,
+            attempted_this_run=attempted_this_run,
+            skipped_complete=skipped_complete,
+            stopped_reason=stopped_reason,
+        ),
+    }
+    if completed_at is not None:
+        curate_state["completed_at"] = completed_at
+
+    run_doc["updated_at"] = iso_now()
+    run_doc.setdefault("state", {})["curate"] = curate_state
+    save_run(run_dir, run_doc)
+    return curate_state
+
+
+def finalize_curate_checkpoint(
+    run_dir: Path,
+    run_doc: dict[str, Any],
+    cases: list[dict[str, Any]],
+    *,
+    backend: str,
+    prompt_version: str,
+    model: str,
+    force: bool,
+    blueprint_by_artifact: dict[str, str] | None,
+    blueprint_by_tech: dict[str, str] | None,
+    started_at: str,
+    max_cases: int,
+    attempted_this_run: int,
+    skipped_complete: int,
+    stopped_reason: str | None,
+) -> dict[str, Any]:
+    summary = build_curate_summary(
+        cases,
+        force=force,
+        blueprint_by_artifact=blueprint_by_artifact,
+        blueprint_by_tech=blueprint_by_tech,
+        max_cases=max_cases,
+        attempted_this_run=attempted_this_run,
+        skipped_complete=skipped_complete,
+        stopped_reason=stopped_reason,
+    )
+    final_status = "complete"
+    if summary["failed"] > 0 or summary["remaining_eligible"] > 0 or stopped_reason is not None:
+        final_status = "partial"
+
+    return persist_curate_checkpoint(
+        run_dir,
+        run_doc,
+        cases,
+        status=final_status,
+        backend=backend,
+        prompt_version=prompt_version,
+        model=model,
+        force=force,
+        blueprint_by_artifact=blueprint_by_artifact,
+        blueprint_by_tech=blueprint_by_tech,
+        started_at=started_at,
+        max_cases=max_cases,
+        attempted_this_run=attempted_this_run,
+        skipped_complete=skipped_complete,
+        stopped_reason=stopped_reason,
+        completed_at=iso_now(),
+    )
+
+
 @dataclass
 class SessionSummary:
     path: Path
     tree: ET.ElementTree
+
+    def session_genome(self) -> str | None:
+        genome = str(self.tree.getroot().attrib.get("genome", "")).strip()
+        return genome or None
 
     def _resources(self) -> list[ET.Element]:
         root = self.tree.getroot()
@@ -418,7 +572,25 @@ class SessionSummary:
                 unresolved.append(path)
         return unresolved
 
-    def write_filtered_session(self, tech: str, out_path: Path) -> None:
+    @staticmethod
+    def prune_empty_panels(root: ET.Element) -> None:
+        for panel in list(root.findall("Panel")):
+            if panel.findall("Track"):
+                continue
+            root.remove(panel)
+
+        panel_layout = root.find("PanelLayout")
+        if panel_layout is not None:
+            root.remove(panel_layout)
+
+    def write_filtered_session(
+        self,
+        tech: str,
+        out_path: Path,
+        *,
+        keep_variant_tracks: bool = True,
+        keep_unknown_benchmark_tracks: bool = True,
+    ) -> None:
         filtered = ET.fromstring(ET.tostring(self.tree.getroot(), encoding="unicode"))
 
         kept_track_ids: set[str] = set()
@@ -432,7 +604,7 @@ class SessionSummary:
                 if "AlignmentTrack" in clazz or "CoverageTrack" in clazz:
                     keep = detect_tech(ttext, tech)
                 elif "VariantTrack" in clazz:
-                    keep = True
+                    keep = keep_variant_tracks
                 elif "SequenceTrack" in clazz:
                     # Keep only reference sequence track. Drop other feature tracks
                     # to avoid loading unrelated remote resources during batch runs.
@@ -442,7 +614,7 @@ class SessionSummary:
                 else:
                     # Keep unknown tracks if they are clearly benchmark context.
                     name = track.attrib.get("name", "").lower()
-                    if "benchmark" in name:
+                    if keep_unknown_benchmark_tracks and "benchmark" in name:
                         keep = True
                 if keep:
                     for attr in ("id",):
@@ -488,6 +660,7 @@ class SessionSummary:
 
             resources_node[:] = kept_resources
 
+        self.prune_empty_panels(filtered)
         out_path.parent.mkdir(parents=True, exist_ok=True)
         ET.ElementTree(filtered).write(out_path, encoding="utf-8", xml_declaration=False)
 
@@ -555,6 +728,42 @@ def parse_session(path: Path) -> SessionSummary:
     except ET.ParseError as exc:
         raise CurationError(f"Failed to parse session XML {path}: {exc}") from exc
     return SessionSummary(path=path, tree=tree)
+
+
+def locus_uses_assembly_space(locus: str | None) -> bool:
+    if not locus:
+        return False
+    chrom = str(locus).split(":", 1)[0].strip().upper()
+    return chrom.endswith("_MATERNAL") or chrom.endswith("_PATERNAL")
+
+
+def genome_looks_like_grch38(genome: str | None) -> bool:
+    if genome is None:
+        return False
+    normalized = str(genome).strip().lower()
+    return normalized in {"hg38", "grch38"} or "hg38" in normalized or "grch38" in normalized
+
+
+def validate_session_genomes_for_cases(
+    cases: list[dict[str, Any]],
+    session_validation: dict[str, SessionSummary],
+) -> None:
+    messages: list[str] = []
+    for view in ("mat", "pat"):
+        summary = session_validation[view]
+        genome = summary.session_genome()
+        if not genome_looks_like_grch38(genome):
+            continue
+        example_locus = next((case["loci"].get(view) for case in cases if locus_uses_assembly_space(case["loci"].get(view))), None)
+        if not example_locus:
+            continue
+        messages.append(
+            f"{view} session genome is {genome!r} but loci look assembly-space (example {example_locus}). "
+            "Use an assembly-space session instead of a GRCh38 session; the same combined assembly session can be used for both mat and pat."
+        )
+
+    if messages:
+        raise CurationError(" ".join(messages))
 
 
 def run_dir_path(runs_dir: Path, run_id: str) -> Path:
@@ -740,6 +949,7 @@ def cmd_import(args: argparse.Namespace) -> int:
         raise CurationError(message)
 
     cases = [make_case(row, idx + 1) for idx, row in enumerate(rows)]
+    validate_session_genomes_for_cases(cases, session_validation)
     save_cases(run_dir, cases)
 
     run_doc = {
@@ -793,6 +1003,7 @@ class RenderTask:
 class RenderBatchJob:
     view: str
     tech: str
+    session_genome: str | None
     session_path: Path
     batch_path: Path
     snapshot_dir: Path
@@ -800,13 +1011,16 @@ class RenderBatchJob:
 
 
 def build_batch_script(job: RenderBatchJob) -> list[str]:
-    lines = [
-        "new",
-        "genome hg38",
-        f"load {job.session_path}",
-        f"snapshotDirectory {job.snapshot_dir}",
-        "maxPanelHeight 1600",
-    ]
+    lines = ["new"]
+    if job.session_genome:
+        lines.append(f"genome {job.session_genome}")
+    lines.extend(
+        [
+            f"load {job.session_path}",
+            f"snapshotDirectory {job.snapshot_dir}",
+            "maxPanelHeight 1600",
+        ]
+    )
     for task in job.tasks:
         lines.extend(
             [
@@ -918,6 +1132,7 @@ def cmd_render(args: argparse.Namespace) -> int:
         raise CurationError("--igv-heap-gb must be a positive integer")
 
     derived_sessions: dict[tuple[str, str], Path] = {}
+    session_genome_by_view_tech: dict[tuple[str, str], str | None] = {}
     techs = ["pacbio"]
     if args.include_element_long:
         techs.append("element_long")
@@ -935,6 +1150,7 @@ def cmd_render(args: argparse.Namespace) -> int:
     manifest_doc: dict[str, Any] | None = None
     manifest_blueprints: dict[str, str] = {}
     manifest_keep_uris_by_tech: dict[str, set[str]] = {}
+    artifact_blueprints: dict[str, str] = {}
     if session_manifest_path is not None:
         manifest_doc = load_session_manifest(session_manifest_path)
         manifest_blueprints = manifest_blueprints_for_render(args.profile, techs, manifest_doc)
@@ -956,11 +1172,21 @@ def cmd_render(args: argparse.Namespace) -> int:
                 continue
             out_session = paths["derived_sessions_dir"] / f"{view}_{tech}.xml"
             keep_uris = manifest_keep_uris_by_tech.get(tech)
-            if keep_uris is not None:
+            artifact_key = artifact_key_for(view, tech)
+            if args.tech_evidence_only:
+                summary.write_filtered_session(
+                    tech,
+                    out_session,
+                    keep_variant_tracks=False,
+                    keep_unknown_benchmark_tracks=False,
+                )
+            elif keep_uris is not None and genome_looks_like_grch38(summary.session_genome()):
                 summary.write_filtered_session_from_keep_uris(keep_uris, out_session)
+                artifact_blueprints[artifact_key] = manifest_blueprints[tech]
             else:
                 summary.write_filtered_session(tech, out_session)
             derived_sessions[(view, tech)] = out_session
+            session_genome_by_view_tech[(view, tech)] = summary.session_genome()
 
     tasks: list[RenderTask] = []
 
@@ -1040,6 +1266,7 @@ def cmd_render(args: argparse.Namespace) -> int:
             RenderBatchJob(
                 view=view,
                 tech=tech,
+                session_genome=session_genome_by_view_tech.get((view, tech)),
                 session_path=group_tasks[0].session_path,
                 batch_path=paths["batches_dir"] / f"{view}_{tech}.batch.txt",
                 snapshot_dir=paths["snapshots_dir"],
@@ -1165,6 +1392,8 @@ def cmd_render(args: argparse.Namespace) -> int:
             "tasks": len(tasks),
             "session_manifest": str(session_manifest_path) if session_manifest_path else None,
             "manifest_blueprints": manifest_blueprints,
+            "artifact_blueprints": artifact_blueprints,
+            "track_mode": "tech_evidence_only" if args.tech_evidence_only else "full",
         },
     }
     save_run(run_dir, run_doc)
@@ -1245,16 +1474,25 @@ def get_system_prompt() -> str:
 
 
 def collect_case_evidence(
-    case: dict[str, Any], blueprint_by_tech: dict[str, str] | None = None
+    case: dict[str, Any],
+    blueprint_by_artifact: dict[str, str] | None = None,
+    blueprint_by_tech: dict[str, str] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[str]]:
     required_items: list[dict[str, Any]] = []
     optional_items: list[dict[str, Any]] = []
     missing: list[str] = []
+    blueprint_by_artifact = blueprint_by_artifact or {}
     blueprint_by_tech = blueprint_by_tech or {}
+    use_artifact_blueprints = bool(blueprint_by_artifact)
 
     for spec in ARTIFACT_SPECS:
         artifact_key = spec["artifact_key"]
         path = case["evidence"]["artifacts"].get(artifact_key)
+        blueprint_id = (
+            blueprint_by_artifact.get(artifact_key)
+            if use_artifact_blueprints
+            else blueprint_by_tech.get(spec["technology"])
+        )
         evidence_item = {
             "artifact_key": artifact_key,
             "view": spec["view"],
@@ -1263,7 +1501,7 @@ def collect_case_evidence(
             "technology_label": TECH_LABELS[spec["technology"]],
             "locus": case["loci"].get(spec["view"]),
             "required": spec["required"],
-            "blueprint_id": blueprint_by_tech.get(spec["technology"]),
+            "blueprint_id": blueprint_id,
             "path": str(Path(path)) if path else None,
         }
 
@@ -1626,72 +1864,182 @@ def cmd_curate(args: argparse.Namespace) -> int:
         raise CurationError(f"Environment variable {args.api_key_env} is required unless --dry-run is used")
 
     system_prompt = get_system_prompt()
-    blueprint_by_tech = run_doc.get("state", {}).get("render", {}).get("summary", {}).get("manifest_blueprints", {}) or {}
+    render_summary = run_doc.get("state", {}).get("render", {}).get("summary", {}) or {}
+    blueprint_by_artifact = render_summary.get("artifact_blueprints", {}) or {}
+    blueprint_by_tech = render_summary.get("manifest_blueprints", {}) or {}
     prompt_version = "v2-labeled-evidence" if args.backend == "openai" else "v2-labeled-evidence-codex-cli"
+    started_at = iso_now()
+    attempted_this_run = 0
+    skipped_complete = 0
+    stopped_reason: str | None = None
 
-    for case in cases:
-        if case["curation"]["status"] == "complete" and not args.force:
-            continue
+    curate_state = persist_curate_checkpoint(
+        run_dir,
+        run_doc,
+        cases,
+        status="running",
+        backend=args.backend,
+        prompt_version=prompt_version,
+        model=args.model,
+        force=args.force,
+        blueprint_by_artifact=blueprint_by_artifact,
+        blueprint_by_tech=blueprint_by_tech,
+        started_at=started_at,
+        max_cases=args.max_cases,
+        attempted_this_run=attempted_this_run,
+        skipped_complete=skipped_complete,
+        stopped_reason=stopped_reason,
+    )
 
-        required_items, optional_items, missing = collect_case_evidence(case, blueprint_by_tech)
-        evidence_items = required_items + optional_items
-
-        if missing:
-            set_case_curation_state(
-                case,
-                CURATION_STATUS_SKIPPED,
-                error="Skipped curation due to missing required artifacts: " + ", ".join(missing),
-                result=None,
-            )
-            continue
-
-        try:
-            if args.dry_run:
-                result = dry_run_decision(case)
-            elif args.backend == "codex-cli":
-                result = call_codex_cli(
-                    codex_cmd=args.codex_cmd,
+    try:
+        for case in cases:
+            if case["curation"]["status"] == "complete" and not args.force:
+                skipped_complete += 1
+                curate_state = persist_curate_checkpoint(
+                    run_dir,
+                    run_doc,
+                    cases,
+                    status="running",
+                    backend=args.backend,
+                    prompt_version=prompt_version,
                     model=args.model,
-                    case=case,
-                    evidence_items=evidence_items,
-                    run_dir=run_dir,
-                    timeout_sec=args.timeout_sec,
+                    force=args.force,
+                    blueprint_by_artifact=blueprint_by_artifact,
+                    blueprint_by_tech=blueprint_by_tech,
+                    started_at=started_at,
+                    max_cases=args.max_cases,
+                    attempted_this_run=attempted_this_run,
+                    skipped_complete=skipped_complete,
+                    stopped_reason=stopped_reason,
                 )
-            else:
-                result = call_openai_chat(
-                    api_key=api_key or "",
-                    model=args.model,
-                    system_prompt=system_prompt,
-                    user_text=build_case_user_text(case, evidence_items),
-                    evidence_items=evidence_items,
-                    timeout_sec=args.timeout_sec,
-                    api_base=api_base,
-                )
+                continue
 
-            set_case_curation_state(
-                case,
-                "complete",
-                error=None,
-                result=build_case_curation_result(
-                    case, result, args.model, evidence_items, backend=args.backend, prompt_version=prompt_version
-                ),
+            required_items, optional_items, missing = collect_case_evidence(
+                case, blueprint_by_artifact, blueprint_by_tech
             )
-        except Exception as exc:  # noqa: BLE001
-            set_case_curation_state(case, "failed", error=str(exc), result=None)
+            evidence_items = required_items + optional_items
 
-    save_cases(run_dir, cases)
+            if missing:
+                set_case_curation_state(
+                    case,
+                    CURATION_STATUS_SKIPPED,
+                    error="Skipped curation due to missing required artifacts: " + ", ".join(missing),
+                    result=None,
+                )
+                curate_state = persist_curate_checkpoint(
+                    run_dir,
+                    run_doc,
+                    cases,
+                    status="running",
+                    backend=args.backend,
+                    prompt_version=prompt_version,
+                    model=args.model,
+                    force=args.force,
+                    blueprint_by_artifact=blueprint_by_artifact,
+                    blueprint_by_tech=blueprint_by_tech,
+                    started_at=started_at,
+                    max_cases=args.max_cases,
+                    attempted_this_run=attempted_this_run,
+                    skipped_complete=skipped_complete,
+                    stopped_reason=stopped_reason,
+                )
+                continue
 
-    counts = curation_status_counts(cases)
+            if args.max_cases and attempted_this_run >= args.max_cases:
+                stopped_reason = "max_cases"
+                break
 
-    run_doc["updated_at"] = iso_now()
-    run_doc["state"]["curate"] = {
-        "status": "complete" if counts["failed"] == 0 else "partial",
-        "completed_at": iso_now(),
-        "summary": {"total": len(cases), **counts, "prompt_version": prompt_version, "backend": args.backend},
-    }
-    save_run(run_dir, run_doc)
+            attempted_this_run += 1
+            try:
+                if args.dry_run:
+                    result = dry_run_decision(case)
+                elif args.backend == "codex-cli":
+                    result = call_codex_cli(
+                        codex_cmd=args.codex_cmd,
+                        model=args.model,
+                        case=case,
+                        evidence_items=evidence_items,
+                        run_dir=run_dir,
+                        timeout_sec=args.timeout_sec,
+                    )
+                else:
+                    result = call_openai_chat(
+                        api_key=api_key or "",
+                        model=args.model,
+                        system_prompt=system_prompt,
+                        user_text=build_case_user_text(case, evidence_items),
+                        evidence_items=evidence_items,
+                        timeout_sec=args.timeout_sec,
+                        api_base=api_base,
+                    )
 
-    print(json.dumps(run_doc["state"]["curate"], indent=2))
+                set_case_curation_state(
+                    case,
+                    "complete",
+                    error=None,
+                    result=build_case_curation_result(
+                        case, result, args.model, evidence_items, backend=args.backend, prompt_version=prompt_version
+                    ),
+                )
+            except Exception as exc:  # noqa: BLE001
+                set_case_curation_state(case, "failed", error=str(exc), result=None)
+
+            curate_state = persist_curate_checkpoint(
+                run_dir,
+                run_doc,
+                cases,
+                status="running",
+                backend=args.backend,
+                prompt_version=prompt_version,
+                model=args.model,
+                force=args.force,
+                blueprint_by_artifact=blueprint_by_artifact,
+                blueprint_by_tech=blueprint_by_tech,
+                started_at=started_at,
+                max_cases=args.max_cases,
+                attempted_this_run=attempted_this_run,
+                skipped_complete=skipped_complete,
+                stopped_reason=stopped_reason,
+            )
+    except KeyboardInterrupt:
+        curate_state = persist_curate_checkpoint(
+            run_dir,
+            run_doc,
+            cases,
+            status="partial",
+            backend=args.backend,
+            prompt_version=prompt_version,
+            model=args.model,
+            force=args.force,
+            blueprint_by_artifact=blueprint_by_artifact,
+            blueprint_by_tech=blueprint_by_tech,
+            started_at=started_at,
+            max_cases=args.max_cases,
+            attempted_this_run=attempted_this_run,
+            skipped_complete=skipped_complete,
+            stopped_reason="interrupted",
+            completed_at=iso_now(),
+        )
+        print(json.dumps(curate_state, indent=2))
+        return 1
+
+    curate_state = finalize_curate_checkpoint(
+        run_dir,
+        run_doc,
+        cases,
+        backend=args.backend,
+        prompt_version=prompt_version,
+        model=args.model,
+        force=args.force,
+        blueprint_by_artifact=blueprint_by_artifact,
+        blueprint_by_tech=blueprint_by_tech,
+        started_at=started_at,
+        max_cases=args.max_cases,
+        attempted_this_run=attempted_this_run,
+        skipped_complete=skipped_complete,
+        stopped_reason=stopped_reason,
+    )
+    print(json.dumps(curate_state, indent=2))
     return 0
 
 
@@ -1722,7 +2070,9 @@ def cmd_curate_batch(args: argparse.Namespace) -> int:
     ensure_dir(paths["batch_results_dir"])
 
     system_prompt = get_system_prompt()
-    blueprint_by_tech = run_doc.get("state", {}).get("render", {}).get("summary", {}).get("manifest_blueprints", {}) or {}
+    render_summary = run_doc.get("state", {}).get("render", {}).get("summary", {}) or {}
+    blueprint_by_artifact = render_summary.get("artifact_blueprints", {}) or {}
+    blueprint_by_tech = render_summary.get("manifest_blueprints", {}) or {}
     prompt_version = "v2-labeled-evidence-batch"
     request_ts = batch_timestamp()
     request_file = paths["batch_requests_dir"] / f"{args.run_id}_requests_{request_ts}.jsonl"
@@ -1737,7 +2087,9 @@ def cmd_curate_batch(args: argparse.Namespace) -> int:
             skipped_complete += 1
             continue
 
-        required_items, optional_items, missing = collect_case_evidence(case, blueprint_by_tech)
+        required_items, optional_items, missing = collect_case_evidence(
+            case, blueprint_by_artifact, blueprint_by_tech
+        )
         evidence_items = required_items + optional_items
         if missing:
             skipped_missing += 1
@@ -1839,7 +2191,9 @@ def cmd_ingest_batch_results(args: argparse.Namespace) -> int:
     ensure_dir(paths["batch_results_dir"])
 
     api_base = os.getenv("OPENAI_API_BASE", "https://api.openai.com/v1")
-    blueprint_by_tech = run_doc.get("state", {}).get("render", {}).get("summary", {}).get("manifest_blueprints", {}) or {}
+    render_summary = run_doc.get("state", {}).get("render", {}).get("summary", {}) or {}
+    blueprint_by_artifact = render_summary.get("artifact_blueprints", {}) or {}
+    blueprint_by_tech = render_summary.get("manifest_blueprints", {}) or {}
     batch_prompt_version = str(run_doc.get("state", {}).get("curate_batch", {}).get("prompt_version", "v1-batch"))
     results_path: Path
     batch_info: dict[str, Any] | None = None
@@ -1905,7 +2259,9 @@ def cmd_ingest_batch_results(args: argparse.Namespace) -> int:
                 continue
 
             try:
-                required_items, optional_items, _ = collect_case_evidence(case, blueprint_by_tech)
+                required_items, optional_items, _ = collect_case_evidence(
+                    case, blueprint_by_artifact, blueprint_by_tech
+                )
                 evidence_items = required_items + optional_items
                 response = row.get("response")
                 status_code = int(response.get("status_code", 0)) if response else 0
@@ -2172,6 +2528,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_render.add_argument("--enable-tview-fallback", action="store_true", default=False)
     p_render.add_argument("--tview-reference", default=None, help="Reference FASTA for optional samtools tview fallback")
+    p_render.add_argument(
+        "--tech-evidence-only",
+        action="store_true",
+        default=False,
+        help="Render minimal tech-only sessions: keep one technology-specific coverage/alignment pair plus reference sequence",
+    )
     p_render.add_argument("--force", action="store_true", help="Re-render even if snapshot files exist")
     p_render.set_defaults(func=cmd_render)
 
@@ -2182,6 +2544,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_curate.add_argument("--api-key-env", default="OPENAI_API_KEY")
     p_curate.add_argument("--codex-cmd", default="codex", help="Codex CLI command used when --backend=codex-cli")
     p_curate.add_argument("--timeout-sec", type=int, default=120)
+    p_curate.add_argument("--max-cases", type=int, default=0)
     p_curate.add_argument("--dry-run", action="store_true", help="Skip API calls and generate deterministic placeholder decisions")
     p_curate.add_argument("--force", action="store_true")
     p_curate.set_defaults(func=cmd_curate)

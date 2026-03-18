@@ -26,6 +26,10 @@ python3 curate_sv.py render --run-id demo_run --profile pacbio-core --workers 4
 # Increase IGV Java heap (helps with large remote sessions)
 python3 curate_sv.py render --run-id demo_run --profile pacbio-core --workers 1 --igv-heap-gb 16
 
+# Minimal alignment-only render for heavy remote sessions
+python3 curate_sv.py render --run-id demo_run --profile pacbio-core \
+  --workers 1 --igv-heap-gb 16 --tech-evidence-only
+
 # Optional element long insert snapshots
 python3 curate_sv.py render --run-id demo_run --profile pacbio-core --include-element-long --workers 4
 
@@ -38,6 +42,10 @@ OPENAI_API_KEY=... python3 curate_sv.py curate --run-id demo_run --model gpt-4.1
 
 # Local dry-run (no API)
 python3 curate_sv.py curate --run-id demo_run --model gpt-4.1 --dry-run
+
+# Local Codex CLI pilot with per-case checkpointing
+python3 curate_sv.py curate --run-id demo_run \
+  --model gpt-5-codex --backend codex-cli --max-cases 5
 
 # 3b) Prepare batch requests for large runs
 python3 curate_sv.py curate-batch --run-id demo_run --model gpt-4.1
@@ -62,16 +70,21 @@ python3 curate_sv.py audit --run-id demo_run
 ## Notes
 
 - Required input columns are validated at `import` time.
+- `ref` should use a GRCh38 session. When `mat` and `pat` loci are on `*_MATERNAL` / `*_PATERNAL` contigs, those views should use an assembly-space session. That can be a shared combined maternal/paternal assembly session as long as its reference FASTA contains both haplotypes.
 - Required evidence for successful case rendering: `ref_pacbio`, `mat_pacbio`, `pat_pacbio`.
 - Cases missing required loci or rendered artifacts are marked `curation_status=skipped` and excluded from batch requests.
 - Optional `element_long` outputs are generated only when matching tracks are present.
 - If IGV rendering fails, optional `samtools tview` fallback text artifacts are attempted when configured.
 - `render` auto-detects IGV launcher from `CURATE_SV_IGV`, then `igv.sh`, then `igv` on `PATH`.
+- Import rejects obviously mismatched GRCh38 `mat`/`pat` sessions for assembly-space loci.
+- `render` now uses the genome declared by each session instead of forcing `hg38` for all views, so assembly-space `mat` and `pat` sessions keep their own reference genomes in the generated IGV batch scripts.
+- `render --tech-evidence-only` strips derived sessions down to a single technology-specific coverage/alignment pair plus reference sequence. This is useful when remote benchmark/context tracks make IGV batch rendering too heavy.
 - Import fails fast when BAM/CRAM resource paths are neither streamable URLs nor existing local files.
 - Optional comparison callset files can be copied into run inputs via `--comparison-vcf` and `--comparison-vcf-index`.
-- Optional session manifests can be copied into run inputs via `--session-manifest`; current manifest wiring is a narrow pilot for the `pacbio-core` structural-variant flow and uses the `stvar_*_grch38` blueprints to preserve benchmark/context tracks in derived sessions.
+- Optional session manifests can be copied into run inputs via `--session-manifest`; current manifest wiring is a narrow pilot for the `pacbio-core` structural-variant flow and uses the `stvar_*_grch38` blueprints to preserve benchmark/context tracks in GRCh38-derived sessions. Assembly-space `mat`/`pat` sessions currently fall back to technology-based filtering until assembly-specific blueprints are added.
 - Batch request files are stored under `batch/requests/`, and ingested outputs under `batch/results/`.
 - `curate-batch` supports `--image-mode data-url` (default) and `--image-mode url` with `--image-url-prefix`.
+- `curate` supports `--max-cases` and checkpoints `cases.jsonl` plus `run.json` after each terminal case outcome, so long Codex/OpenAI runs can be resumed safely.
 
 ## Current Status
 
