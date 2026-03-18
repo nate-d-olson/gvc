@@ -64,6 +64,16 @@ PROFILE_MANIFEST_BLUEPRINTS = {
         "element_long": "stvar_element_long_grch38",
     }
 }
+ARTIFACT_SPECS = (
+    {"artifact_key": "ref_pacbio", "view": "ref", "technology": "pacbio", "required": True},
+    {"artifact_key": "mat_pacbio", "view": "mat", "technology": "pacbio", "required": True},
+    {"artifact_key": "pat_pacbio", "view": "pat", "technology": "pacbio", "required": True},
+    {"artifact_key": "ref_element_long", "view": "ref", "technology": "element_long", "required": False},
+    {"artifact_key": "mat_element_long", "view": "mat", "technology": "element_long", "required": False},
+    {"artifact_key": "pat_element_long", "view": "pat", "technology": "element_long", "required": False},
+)
+VIEW_LABELS = {"ref": "Reference", "mat": "Maternal", "pat": "Paternal"}
+TECH_LABELS = {"pacbio": "PacBio HiFi", "element_long": "Element Long Insert"}
 
 TECH_PATTERNS = {
     "pacbio": [
@@ -1227,40 +1237,93 @@ def get_system_prompt() -> str:
         "You are curating structural variant discrepancies. "
         "Given SV metadata and sequencing evidence images, choose exactly one decision: "
         "benchmark_correct, comparison_correct, or unsure. "
+        "Each evidence image is preceded by a text label describing view, technology, locus, artifact key, and blueprint. "
+        "Use those labels explicitly instead of relying on image order alone. "
+        "Compare ref, mat, and pat evidence separately, then reconcile them into a single decision. "
         "If evidence is conflicting or low quality, choose unsure."
     )
 
 
-def build_case_user_text(case: dict[str, Any]) -> str:
+def collect_case_evidence(
+    case: dict[str, Any], blueprint_by_tech: dict[str, str] | None = None
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[str]]:
+    required_items: list[dict[str, Any]] = []
+    optional_items: list[dict[str, Any]] = []
+    missing: list[str] = []
+    blueprint_by_tech = blueprint_by_tech or {}
+
+    for spec in ARTIFACT_SPECS:
+        artifact_key = spec["artifact_key"]
+        path = case["evidence"]["artifacts"].get(artifact_key)
+        evidence_item = {
+            "artifact_key": artifact_key,
+            "view": spec["view"],
+            "view_label": VIEW_LABELS[spec["view"]],
+            "technology": spec["technology"],
+            "technology_label": TECH_LABELS[spec["technology"]],
+            "locus": case["loci"].get(spec["view"]),
+            "required": spec["required"],
+            "blueprint_id": blueprint_by_tech.get(spec["technology"]),
+            "path": str(Path(path)) if path else None,
+        }
+
+        if not path or not Path(path).exists():
+            if spec["required"]:
+                missing.append(artifact_key)
+            continue
+
+        if spec["required"]:
+            required_items.append(evidence_item)
+        else:
+            optional_items.append(evidence_item)
+
+    return required_items, optional_items, missing
+
+
+def build_case_user_text(case: dict[str, Any], evidence_items: list[dict[str, Any]]) -> str:
     payload = {
         "case_id": case["case_id"],
         "loci": case["loci"],
         "input": case["input"],
+        "evidence_panels": [
+            {
+                "artifact_key": item["artifact_key"],
+                "view": item["view"],
+                "technology": item["technology"],
+                "locus": item["locus"],
+                "required": item["required"],
+                "blueprint_id": item["blueprint_id"],
+            }
+            for item in evidence_items
+        ],
         "instructions": (
             "Assess whether sequencing evidence supports the benchmark callset or comparison callset for this discrepancy. "
-            "Return decision and concise justification grounded in visible alignment evidence and context."
+            "Use the labeled evidence panels explicitly, compare ref/mat/pat separately, and ground the decision in visible alignment evidence plus contextual tracks."
         ),
     }
     return json.dumps(payload, ensure_ascii=False)
 
 
-def collect_case_image_paths(case: dict[str, Any]) -> tuple[list[Path], list[Path], list[str]]:
-    required_paths: list[Path] = []
-    missing: list[str] = []
-    for key in ["ref_pacbio", "mat_pacbio", "pat_pacbio"]:
-        path = case["evidence"]["artifacts"].get(key)
-        if not path or not Path(path).exists():
-            missing.append(key)
-        else:
-            required_paths.append(Path(path))
+def build_evidence_label_text(item: dict[str, Any]) -> str:
+    parts = [
+        f"Evidence image: artifact_key={item['artifact_key']}",
+        f"view={item['view']}",
+        f"technology={item['technology_label']}",
+        f"locus={item['locus'] or 'unknown'}",
+    ]
+    if item.get("blueprint_id"):
+        parts.append(f"blueprint={item['blueprint_id']}")
+    return "; ".join(parts) + "."
 
-    optional_paths: list[Path] = []
-    for key in ["ref_element_long", "mat_element_long", "pat_element_long"]:
-        path = case["evidence"]["artifacts"].get(key)
-        if path and Path(path).exists():
-            optional_paths.append(Path(path))
 
-    return required_paths, optional_paths, missing
+def build_evidence_content_items(
+    evidence_items: list[dict[str, Any]], image_builder: Any
+) -> list[dict[str, Any]]:
+    content: list[dict[str, Any]] = []
+    for item in evidence_items:
+        content.append({"type": "text", "text": build_evidence_label_text(item)})
+        content.append(image_builder(item))
+    return content
 
 
 def validate_decision_payload(result: dict[str, Any]) -> None:
@@ -1272,7 +1335,13 @@ def validate_decision_payload(result: dict[str, Any]) -> None:
         raise CurationError("Model returned empty rationale_text")
 
 
-def build_case_curation_result(case: dict[str, Any], result: dict[str, Any], model: str, prompt_version: str = "v1") -> dict[str, Any]:
+def build_case_curation_result(
+    case: dict[str, Any],
+    result: dict[str, Any],
+    model: str,
+    evidence_items: list[dict[str, Any]],
+    prompt_version: str = "v1",
+) -> dict[str, Any]:
     validate_decision_payload(result)
     return {
         "decision": result.get("decision"),
@@ -1281,15 +1350,20 @@ def build_case_curation_result(case: dict[str, Any], result: dict[str, Any], mod
         "confidence_note": str(result.get("confidence_note", "")).strip(),
         "artifact_paths": {
             key: case["evidence"]["artifacts"].get(key)
-            for key in [
-                "ref_pacbio",
-                "mat_pacbio",
-                "pat_pacbio",
-                "ref_element_long",
-                "mat_element_long",
-                "pat_element_long",
-            ]
+            for key in [spec["artifact_key"] for spec in ARTIFACT_SPECS]
         },
+        "evidence_panels": [
+            {
+                "artifact_key": item["artifact_key"],
+                "view": item["view"],
+                "technology": item["technology"],
+                "locus": item["locus"],
+                "required": item["required"],
+                "blueprint_id": item["blueprint_id"],
+                "path": item["path"],
+            }
+            for item in evidence_items
+        ],
         "model": model,
         "prompt_version": prompt_version,
         "created_at": iso_now(),
@@ -1409,18 +1483,17 @@ def call_openai_chat(
     model: str,
     system_prompt: str,
     user_text: str,
-    image_paths: list[Path],
+    evidence_items: list[dict[str, Any]],
     timeout_sec: int,
     api_base: str,
 ) -> dict[str, Any]:
-    content: list[dict[str, Any]] = []
-    for image_path in image_paths:
-        content.append(
-            {
-                "type": "image_url",
-                "image_url": {"url": _encode_image_data_url(image_path)},
-            }
-        )
+    content = build_evidence_content_items(
+        evidence_items,
+        lambda item: {
+            "type": "image_url",
+            "image_url": {"url": _encode_image_data_url(Path(str(item["path"])))},
+        },
+    )
     payload = build_chat_completion_payload(
         model=model,
         system_prompt=system_prompt,
@@ -1445,7 +1518,7 @@ def dry_run_decision(case: dict[str, Any]) -> dict[str, Any]:
     return {
         "decision": decision,
         "rationale_text": "Dry-run heuristic decision based on unique_to label. Replace by model-backed output in production runs.",
-        "evidence_summary": "Three-view snapshot bundle was provided to curation engine.",
+        "evidence_summary": "Labeled ref/mat/pat snapshot bundle was provided to the curation engine.",
         "confidence_note": "dry-run",
     }
 
@@ -1466,12 +1539,15 @@ def cmd_curate(args: argparse.Namespace) -> int:
         raise CurationError(f"Environment variable {args.api_key_env} is required unless --dry-run is used")
 
     system_prompt = get_system_prompt()
+    blueprint_by_tech = run_doc.get("state", {}).get("render", {}).get("summary", {}).get("manifest_blueprints", {}) or {}
+    prompt_version = "v2-labeled-evidence"
 
     for case in cases:
         if case["curation"]["status"] == "complete" and not args.force:
             continue
 
-        required_paths, optional_paths, missing = collect_case_image_paths(case)
+        required_items, optional_items, missing = collect_case_evidence(case, blueprint_by_tech)
+        evidence_items = required_items + optional_items
 
         if missing:
             set_case_curation_state(
@@ -1490,8 +1566,8 @@ def cmd_curate(args: argparse.Namespace) -> int:
                     api_key=api_key or "",
                     model=args.model,
                     system_prompt=system_prompt,
-                    user_text=build_case_user_text(case),
-                    image_paths=required_paths + optional_paths,
+                    user_text=build_case_user_text(case, evidence_items),
+                    evidence_items=evidence_items,
                     timeout_sec=args.timeout_sec,
                     api_base=api_base,
                 )
@@ -1500,7 +1576,7 @@ def cmd_curate(args: argparse.Namespace) -> int:
                 case,
                 "complete",
                 error=None,
-                result=build_case_curation_result(case, result, args.model, prompt_version="v1"),
+                result=build_case_curation_result(case, result, args.model, evidence_items, prompt_version=prompt_version),
             )
         except Exception as exc:  # noqa: BLE001
             set_case_curation_state(case, "failed", error=str(exc), result=None)
@@ -1513,7 +1589,7 @@ def cmd_curate(args: argparse.Namespace) -> int:
     run_doc["state"]["curate"] = {
         "status": "complete" if counts["failed"] == 0 else "partial",
         "completed_at": iso_now(),
-        "summary": {"total": len(cases), **counts},
+        "summary": {"total": len(cases), **counts, "prompt_version": prompt_version},
     }
     save_run(run_dir, run_doc)
 
@@ -1521,7 +1597,10 @@ def cmd_curate(args: argparse.Namespace) -> int:
     return 0
 
 
-def build_image_item_for_batch(path: Path, run_dir: Path, mode: str, image_url_prefix: str | None) -> dict[str, Any]:
+def build_image_item_for_batch(
+    evidence_item: dict[str, Any], run_dir: Path, mode: str, image_url_prefix: str | None
+) -> dict[str, Any]:
+    path = Path(str(evidence_item["path"]))
     if mode == "data-url":
         return {"type": "image_url", "image_url": {"url": _encode_image_data_url(path)}}
 
@@ -1545,6 +1624,8 @@ def cmd_curate_batch(args: argparse.Namespace) -> int:
     ensure_dir(paths["batch_results_dir"])
 
     system_prompt = get_system_prompt()
+    blueprint_by_tech = run_doc.get("state", {}).get("render", {}).get("summary", {}).get("manifest_blueprints", {}) or {}
+    prompt_version = "v2-labeled-evidence-batch"
     request_ts = batch_timestamp()
     request_file = paths["batch_requests_dir"] / f"{args.run_id}_requests_{request_ts}.jsonl"
     latest_file = paths["batch_requests_dir"] / "latest_requests.jsonl"
@@ -1558,7 +1639,8 @@ def cmd_curate_batch(args: argparse.Namespace) -> int:
             skipped_complete += 1
             continue
 
-        required_paths, optional_paths, missing = collect_case_image_paths(case)
+        required_items, optional_items, missing = collect_case_evidence(case, blueprint_by_tech)
+        evidence_items = required_items + optional_items
         if missing:
             skipped_missing += 1
             set_case_curation_state(
@@ -1569,14 +1651,15 @@ def cmd_curate_batch(args: argparse.Namespace) -> int:
             )
             continue
 
-        image_items: list[dict[str, Any]] = []
-        for path in required_paths + optional_paths:
-            image_items.append(build_image_item_for_batch(path, run_dir, args.image_mode, args.image_url_prefix))
+        image_items = build_evidence_content_items(
+            evidence_items,
+            lambda item: build_image_item_for_batch(item, run_dir, args.image_mode, args.image_url_prefix),
+        )
 
         payload = build_chat_completion_payload(
             model=args.model,
             system_prompt=system_prompt,
-            user_text=build_case_user_text(case),
+            user_text=build_case_user_text(case, evidence_items),
             content_items=image_items,
         )
         request_row = {
@@ -1607,6 +1690,7 @@ def cmd_curate_batch(args: argparse.Namespace) -> int:
         "skipped_missing_artifacts": skipped_missing,
         "image_mode": args.image_mode,
         "model": args.model,
+        "prompt_version": prompt_version,
     }
 
     api_base = os.getenv("OPENAI_API_BASE", "https://api.openai.com/v1")
@@ -1657,6 +1741,8 @@ def cmd_ingest_batch_results(args: argparse.Namespace) -> int:
     ensure_dir(paths["batch_results_dir"])
 
     api_base = os.getenv("OPENAI_API_BASE", "https://api.openai.com/v1")
+    blueprint_by_tech = run_doc.get("state", {}).get("render", {}).get("summary", {}).get("manifest_blueprints", {}) or {}
+    batch_prompt_version = str(run_doc.get("state", {}).get("curate_batch", {}).get("prompt_version", "v1-batch"))
     results_path: Path
     batch_info: dict[str, Any] | None = None
     batch_id = args.batch_id
@@ -1721,6 +1807,8 @@ def cmd_ingest_batch_results(args: argparse.Namespace) -> int:
                 continue
 
             try:
+                required_items, optional_items, _ = collect_case_evidence(case, blueprint_by_tech)
+                evidence_items = required_items + optional_items
                 response = row.get("response")
                 status_code = int(response.get("status_code", 0)) if response else 0
                 if response and 200 <= status_code < 300:
@@ -1733,7 +1821,9 @@ def cmd_ingest_batch_results(args: argparse.Namespace) -> int:
                         case,
                         "complete",
                         error=None,
-                        result=build_case_curation_result(case, result, model_name, prompt_version="v1-batch"),
+                        result=build_case_curation_result(
+                            case, result, model_name, evidence_items, prompt_version=batch_prompt_version
+                        ),
                     )
                     applied += 1
                 else:

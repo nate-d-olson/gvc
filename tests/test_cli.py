@@ -419,6 +419,81 @@ class CliTestCase(unittest.TestCase):
         msgs = first["body"]["messages"]
         self.assertEqual(msgs[0]["role"], "system")
         self.assertEqual(msgs[1]["role"], "user")
+        content = msgs[1]["content"]
+        self.assertEqual(content[0]["type"], "text")
+        payload = json.loads(content[0]["text"])
+        self.assertEqual(payload["evidence_panels"][0]["artifact_key"], "ref_pacbio")
+        self.assertEqual(content[1]["type"], "text")
+        self.assertIn("artifact_key=ref_pacbio", content[1]["text"])
+        self.assertIn("view=ref", content[1]["text"])
+        self.assertIn("technology=PacBio HiFi", content[1]["text"])
+        self.assertEqual(content[2]["type"], "image_url")
+        self.assertEqual(state["prompt_version"], "v2-labeled-evidence-batch")
+
+    def test_curate_batch_includes_manifest_blueprint_labels(self) -> None:
+        manifest_path = ROOT / "docs" / "hg002_q100_sources.draft.yaml"
+        code = main(
+            [
+                "--runs-dir",
+                str(self.runs_dir),
+                "import",
+                "--run-id",
+                "batch_manifest_labels",
+                "--sampled-tsv",
+                str(FIXTURES / "sample_sv.tsv"),
+                "--ref-session",
+                str(FIXTURES / "sample_session_manifest.xml"),
+                "--mat-session",
+                str(FIXTURES / "sample_session_manifest.xml"),
+                "--pat-session",
+                str(FIXTURES / "sample_session_manifest.xml"),
+                "--session-manifest",
+                str(manifest_path),
+            ]
+        )
+        self.assertEqual(code, 0)
+
+        run_dir = self.runs_dir / "batch_manifest_labels"
+        code = main(
+            [
+                "--runs-dir",
+                str(self.runs_dir),
+                "render",
+                "--run-id",
+                "batch_manifest_labels",
+                "--profile",
+                "pacbio-core",
+                "--include-element-long",
+                "--workers",
+                "2",
+                "--igv-cmd",
+                str(self.fake_igv),
+            ]
+        )
+        self.assertEqual(code, 0)
+
+        code = main(
+            [
+                "--runs-dir",
+                str(self.runs_dir),
+                "curate-batch",
+                "--run-id",
+                "batch_manifest_labels",
+                "--model",
+                "gpt-4.1",
+                "--image-mode",
+                "data-url",
+            ]
+        )
+        self.assertEqual(code, 0)
+
+        run_doc = read_json(run_dir / "run.json")
+        request_file = Path(run_doc["state"]["curate_batch"]["request_file"])
+        first = json.loads(request_file.read_text(encoding="utf-8").splitlines()[0])
+        content = first["body"]["messages"][1]["content"]
+        label_texts = [item["text"] for item in content if item["type"] == "text"][1:]
+        self.assertTrue(any("blueprint=stvar_pacbio_grch38" in text for text in label_texts))
+        self.assertTrue(any("blueprint=stvar_element_long_grch38" in text for text in label_texts))
 
     def test_curate_batch_skips_missing_required_artifacts(self) -> None:
         missing_pat_tsv = self.tmpdir / "missing_pat.tsv"
