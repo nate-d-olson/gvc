@@ -1340,6 +1340,7 @@ def build_case_curation_result(
     result: dict[str, Any],
     model: str,
     evidence_items: list[dict[str, Any]],
+    backend: str = "openai",
     prompt_version: str = "v1",
 ) -> dict[str, Any]:
     validate_decision_payload(result)
@@ -1364,6 +1365,7 @@ def build_case_curation_result(
             }
             for item in evidence_items
         ],
+        "backend": backend,
         "model": model,
         "prompt_version": prompt_version,
         "created_at": iso_now(),
@@ -1506,6 +1508,91 @@ def call_openai_chat(
     return result
 
 
+def build_codex_exec_prompt(case: dict[str, Any], evidence_items: list[dict[str, Any]]) -> str:
+    lines = [
+        get_system_prompt(),
+        "",
+        "Return only JSON that matches the provided schema.",
+        "Do not run shell commands or modify files.",
+        "",
+        "Case payload:",
+        build_case_user_text(case, evidence_items),
+        "",
+        "Attached images are in this exact order:",
+    ]
+    for index, item in enumerate(evidence_items, start=1):
+        lines.append(f"{index}. {build_evidence_label_text(item)}")
+    return "\n".join(lines)
+
+
+def call_codex_cli(
+    codex_cmd: str,
+    model: str,
+    case: dict[str, Any],
+    evidence_items: list[dict[str, Any]],
+    run_dir: Path,
+    timeout_sec: int,
+) -> dict[str, Any]:
+    if shutil.which(codex_cmd) is None and not Path(codex_cmd).exists():
+        raise CurationError(f"Codex CLI command not found: {codex_cmd}")
+
+    prompt = build_codex_exec_prompt(case, evidence_items)
+    with tempfile.TemporaryDirectory(prefix="curate_sv_codex_") as tmpdir:
+        tmp = Path(tmpdir)
+        schema_path = tmp / "decision_schema.json"
+        output_path = tmp / "codex_result.json"
+        schema_path.write_text(json.dumps(decision_json_schema()["schema"], indent=2) + "\n", encoding="utf-8")
+
+        cmd = [
+            codex_cmd,
+            "exec",
+            "--sandbox",
+            "read-only",
+            "--color",
+            "never",
+            "--skip-git-repo-check",
+            "-C",
+            str(run_dir),
+            "-m",
+            model,
+            "--output-schema",
+            str(schema_path),
+            "-o",
+            str(output_path),
+        ]
+        for item in evidence_items:
+            cmd.extend(["-i", str(item["path"])])
+        cmd.append("-")
+
+        try:
+            proc = subprocess.run(
+                cmd,
+                input=prompt,
+                capture_output=True,
+                text=True,
+                timeout=timeout_sec,
+                check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise CurationError(f"Codex CLI timed out after {timeout_sec}s") from exc
+        except FileNotFoundError as exc:
+            raise CurationError(f"Codex CLI command not found: {codex_cmd}") from exc
+
+        if proc.returncode != 0:
+            detail = proc.stderr.strip() or proc.stdout.strip() or f"exit={proc.returncode}"
+            raise CurationError(f"Codex CLI failed: {detail}")
+        if not output_path.exists():
+            raise CurationError("Codex CLI did not produce an output file")
+
+        try:
+            result = json.loads(output_path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError as exc:
+            raise CurationError(f"Codex CLI returned invalid JSON: {exc}") from exc
+
+    validate_decision_payload(result)
+    return result
+
+
 def dry_run_decision(case: dict[str, Any]) -> dict[str, Any]:
     unique_to = str(case["input"].get("unique_to", "")).strip().lower()
     if unique_to == "comparison":
@@ -1535,12 +1622,12 @@ def cmd_curate(args: argparse.Namespace) -> int:
     api_key = os.getenv(args.api_key_env)
     api_base = os.getenv("OPENAI_API_BASE", "https://api.openai.com/v1")
 
-    if not args.dry_run and not api_key:
+    if args.backend == "openai" and not args.dry_run and not api_key:
         raise CurationError(f"Environment variable {args.api_key_env} is required unless --dry-run is used")
 
     system_prompt = get_system_prompt()
     blueprint_by_tech = run_doc.get("state", {}).get("render", {}).get("summary", {}).get("manifest_blueprints", {}) or {}
-    prompt_version = "v2-labeled-evidence"
+    prompt_version = "v2-labeled-evidence" if args.backend == "openai" else "v2-labeled-evidence-codex-cli"
 
     for case in cases:
         if case["curation"]["status"] == "complete" and not args.force:
@@ -1561,6 +1648,15 @@ def cmd_curate(args: argparse.Namespace) -> int:
         try:
             if args.dry_run:
                 result = dry_run_decision(case)
+            elif args.backend == "codex-cli":
+                result = call_codex_cli(
+                    codex_cmd=args.codex_cmd,
+                    model=args.model,
+                    case=case,
+                    evidence_items=evidence_items,
+                    run_dir=run_dir,
+                    timeout_sec=args.timeout_sec,
+                )
             else:
                 result = call_openai_chat(
                     api_key=api_key or "",
@@ -1576,7 +1672,9 @@ def cmd_curate(args: argparse.Namespace) -> int:
                 case,
                 "complete",
                 error=None,
-                result=build_case_curation_result(case, result, args.model, evidence_items, prompt_version=prompt_version),
+                result=build_case_curation_result(
+                    case, result, args.model, evidence_items, backend=args.backend, prompt_version=prompt_version
+                ),
             )
         except Exception as exc:  # noqa: BLE001
             set_case_curation_state(case, "failed", error=str(exc), result=None)
@@ -1589,7 +1687,7 @@ def cmd_curate(args: argparse.Namespace) -> int:
     run_doc["state"]["curate"] = {
         "status": "complete" if counts["failed"] == 0 else "partial",
         "completed_at": iso_now(),
-        "summary": {"total": len(cases), **counts, "prompt_version": prompt_version},
+        "summary": {"total": len(cases), **counts, "prompt_version": prompt_version, "backend": args.backend},
     }
     save_run(run_dir, run_doc)
 
@@ -1822,7 +1920,12 @@ def cmd_ingest_batch_results(args: argparse.Namespace) -> int:
                         "complete",
                         error=None,
                         result=build_case_curation_result(
-                            case, result, model_name, evidence_items, prompt_version=batch_prompt_version
+                            case,
+                            result,
+                            model_name,
+                            evidence_items,
+                            backend="openai-batch",
+                            prompt_version=batch_prompt_version,
                         ),
                     )
                     applied += 1
@@ -1882,6 +1985,7 @@ def export_rows(cases: list[dict[str, Any]], input_fields: list[str]) -> list[di
         row["rationale_text"] = result.get("rationale_text") if result else ""
         row["evidence_summary"] = result.get("evidence_summary") if result else ""
         row["confidence_note"] = result.get("confidence_note") if result else ""
+        row["backend"] = result.get("backend") if result else ""
         row["model"] = result.get("model") if result else ""
         row["prompt_version"] = result.get("prompt_version") if result else ""
         row["curated_at"] = result.get("created_at") if result else ""
@@ -2074,7 +2178,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_curate = subparsers.add_parser("curate", help="Run AI curation decisions over rendered artifacts")
     p_curate.add_argument("--run-id", required=True)
     p_curate.add_argument("--model", required=True)
+    p_curate.add_argument("--backend", choices=["openai", "codex-cli"], default="openai")
     p_curate.add_argument("--api-key-env", default="OPENAI_API_KEY")
+    p_curate.add_argument("--codex-cmd", default="codex", help="Codex CLI command used when --backend=codex-cli")
     p_curate.add_argument("--timeout-sec", type=int, default=120)
     p_curate.add_argument("--dry-run", action="store_true", help="Skip API calls and generate deterministic placeholder decisions")
     p_curate.add_argument("--force", action="store_true")

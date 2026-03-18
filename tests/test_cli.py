@@ -58,6 +58,70 @@ sys.exit(0)
     script_path.chmod(0o755)
 
 
+def make_fake_codex(script_path: Path) -> None:
+    script_path.write_text(
+        """#!/usr/bin/env python3
+import json
+import os
+import pathlib
+import sys
+
+args = sys.argv[1:]
+output_path = None
+schema_path = None
+images = []
+i = 0
+while i < len(args):
+    arg = args[i]
+    if arg in {'-o', '--output-last-message'} and i + 1 < len(args):
+        output_path = pathlib.Path(args[i + 1])
+        i += 2
+        continue
+    if arg == '--output-schema' and i + 1 < len(args):
+        schema_path = pathlib.Path(args[i + 1])
+        i += 2
+        continue
+    if arg in {'-i', '--image'} and i + 1 < len(args):
+        images.append(args[i + 1])
+        i += 2
+        continue
+    i += 1
+
+prompt = sys.stdin.read()
+if output_path is None:
+    print('missing output path', file=sys.stderr)
+    sys.exit(2)
+if schema_path is None or not schema_path.exists():
+    print('missing schema path', file=sys.stderr)
+    sys.exit(3)
+
+result = {
+    'decision': 'benchmark_correct',
+    'rationale_text': 'Mock Codex rationale grounded in the labeled evidence bundle for this test case.',
+    'evidence_summary': 'Mock Codex summary based on attached ref mat and pat evidence images.',
+    'confidence_note': 'medium',
+}
+output_path.write_text(json.dumps(result), encoding='utf-8')
+
+log_path = os.getenv('FAKE_CODEX_LOG')
+if log_path:
+    pathlib.Path(log_path).write_text(
+        json.dumps(
+            {
+                'argv': args,
+                'images': images,
+                'prompt': prompt,
+            }
+        ),
+        encoding='utf-8',
+    )
+sys.exit(0)
+""",
+        encoding="utf-8",
+    )
+    script_path.chmod(0o755)
+
+
 class CliTestCase(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
@@ -65,7 +129,9 @@ class CliTestCase(unittest.TestCase):
         self.runs_dir = self.tmpdir / "runs"
         self.out_dir = self.tmpdir / "exports"
         self.fake_igv = self.tmpdir / "fake_igv.py"
+        self.fake_codex = self.tmpdir / "fake_codex.py"
         make_fake_igv(self.fake_igv)
+        make_fake_codex(self.fake_codex)
 
     def tearDown(self) -> None:
         self.tmp.cleanup()
@@ -341,6 +407,65 @@ class CliTestCase(unittest.TestCase):
 
         rows = [line for line in jsonl_path.read_text(encoding="utf-8").splitlines() if line.strip()]
         self.assertEqual(len(rows), len(cases))
+
+    def test_curate_codex_cli_backend_without_api_key(self) -> None:
+        run_dir = self._import_run("codex_cli", "sample_session_pacbio_only.xml")
+
+        code = main(
+            [
+                "--runs-dir",
+                str(self.runs_dir),
+                "render",
+                "--run-id",
+                "codex_cli",
+                "--profile",
+                "pacbio-core",
+                "--workers",
+                "2",
+                "--igv-cmd",
+                str(self.fake_igv),
+            ]
+        )
+        self.assertEqual(code, 0)
+
+        log_path = self.tmpdir / "fake_codex_log.json"
+        prior_api_key = os.environ.pop("OPENAI_API_KEY", None)
+        os.environ["FAKE_CODEX_LOG"] = str(log_path)
+        try:
+            code = main(
+                [
+                    "--runs-dir",
+                    str(self.runs_dir),
+                    "curate",
+                    "--run-id",
+                    "codex_cli",
+                    "--model",
+                    "gpt-5-codex",
+                    "--backend",
+                    "codex-cli",
+                    "--codex-cmd",
+                    str(self.fake_codex),
+                ]
+            )
+        finally:
+            os.environ.pop("FAKE_CODEX_LOG", None)
+            if prior_api_key is not None:
+                os.environ["OPENAI_API_KEY"] = prior_api_key
+        self.assertEqual(code, 0)
+
+        cases = read_jsonl(run_dir / "state" / "cases.jsonl")
+        for case in cases:
+            self.assertEqual(case["curation"]["status"], "complete")
+            result = case["curation"]["result"]
+            self.assertEqual(result["backend"], "codex-cli")
+            self.assertEqual(result["model"], "gpt-5-codex")
+            self.assertEqual(result["prompt_version"], "v2-labeled-evidence-codex-cli")
+
+        logged = json.loads(log_path.read_text(encoding="utf-8"))
+        self.assertEqual(len(logged["images"]), 3)
+        self.assertIn("artifact_key=ref_pacbio", logged["prompt"])
+        self.assertIn("artifact_key=mat_pacbio", logged["prompt"])
+        self.assertIn("artifact_key=pat_pacbio", logged["prompt"])
 
     def test_render_resume_skips_existing_without_force(self) -> None:
         run_dir = self._import_run("resume", "sample_session_with_element.xml")
