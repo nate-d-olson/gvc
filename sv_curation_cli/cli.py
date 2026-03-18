@@ -25,6 +25,8 @@ from pathlib import Path
 from typing import Any
 from xml.etree import ElementTree as ET
 
+import yaml
+
 REQUIRED_COLUMNS = [
     "unique_to",
     "TR_anno",
@@ -49,6 +51,19 @@ REQUIRED_COLUMNS = [
 DECISIONS = {"benchmark_correct", "comparison_correct", "unsure"}
 PROFILE_PACBIO_CORE = "pacbio-core"
 CURATION_STATUS_SKIPPED = "skipped"
+MANIFEST_RESOURCE_SECTIONS = (
+    "references",
+    "benchmarks",
+    "stratifications",
+    "alignments",
+    "comparison_callsets",
+)
+PROFILE_MANIFEST_BLUEPRINTS = {
+    PROFILE_PACBIO_CORE: {
+        "pacbio": "stvar_pacbio_grch38",
+        "element_long": "stvar_element_long_grch38",
+    }
+}
 
 TECH_PATTERNS = {
     "pacbio": [
@@ -203,6 +218,82 @@ def infer_index_uri(data_uri: str, resource_type: str) -> str | None:
     return None
 
 
+def load_session_manifest(path: Path) -> dict[str, Any]:
+    try:
+        with path.open("r", encoding="utf-8") as handle:
+            manifest = yaml.safe_load(handle)
+    except FileNotFoundError as exc:
+        raise CurationError(f"Session manifest not found: {path}") from exc
+    except yaml.YAMLError as exc:
+        raise CurationError(f"Failed to parse session manifest {path}: {exc}") from exc
+
+    if not isinstance(manifest, dict):
+        raise CurationError(f"Session manifest must be a mapping: {path}")
+    if not isinstance(manifest.get("session_blueprints"), dict):
+        raise CurationError(f"Session manifest is missing session_blueprints: {path}")
+    return manifest
+
+
+def manifest_resource_index(manifest: dict[str, Any]) -> dict[str, str]:
+    index: dict[str, str] = {}
+    for section in MANIFEST_RESOURCE_SECTIONS:
+        section_payload = manifest.get(section, {})
+        if not isinstance(section_payload, dict):
+            continue
+        for resource_id, resource_payload in section_payload.items():
+            if not isinstance(resource_payload, dict):
+                continue
+            uri = str(resource_payload.get("uri", "")).strip()
+            if uri:
+                index[str(resource_id)] = normalize_resource_uri(uri)
+    return index
+
+
+def resolve_manifest_keep_uris(manifest: dict[str, Any], blueprint_id: str) -> set[str]:
+    blueprints = manifest.get("session_blueprints", {})
+    if blueprint_id not in blueprints:
+        raise CurationError(f"Session manifest is missing blueprint: {blueprint_id}")
+
+    blueprint = blueprints[blueprint_id]
+    keep_ids = blueprint.get("keep", [])
+    if not isinstance(keep_ids, list):
+        raise CurationError(f"Manifest blueprint {blueprint_id} has invalid keep list")
+
+    resources = manifest_resource_index(manifest)
+    keep_uris: set[str] = set()
+    missing_ids: list[str] = []
+    for resource_id in keep_ids:
+        resource_uri = resources.get(str(resource_id))
+        if not resource_uri:
+            missing_ids.append(str(resource_id))
+            continue
+        keep_uris.add(resource_uri)
+
+    if missing_ids:
+        raise CurationError(
+            f"Manifest blueprint {blueprint_id} references unknown resources: {', '.join(sorted(missing_ids))}"
+        )
+
+    return keep_uris
+
+
+def manifest_blueprints_for_render(profile: str, techs: list[str], manifest: dict[str, Any]) -> dict[str, str]:
+    profile_blueprints = PROFILE_MANIFEST_BLUEPRINTS.get(profile)
+    if not profile_blueprints:
+        raise CurationError(f"No manifest blueprint mapping is configured for profile: {profile}")
+
+    selected: dict[str, str] = {}
+    known_blueprints = manifest.get("session_blueprints", {})
+    for tech in techs:
+        blueprint_id = profile_blueprints.get(tech)
+        if not blueprint_id:
+            raise CurationError(f"No manifest blueprint is configured for profile={profile} tech={tech}")
+        if blueprint_id not in known_blueprints:
+            raise CurationError(f"Session manifest is missing blueprint: {blueprint_id}")
+        selected[tech] = blueprint_id
+    return selected
+
+
 def set_case_curation_state(case: dict[str, Any], status: str, *, error: str | None, result: dict[str, Any] | None) -> None:
     case["curation"]["status"] = status
     case["curation"]["updated_at"] = iso_now()
@@ -260,6 +351,37 @@ class SessionSummary:
                 track.attrib.get("clazz", ""),
             ]
         )
+
+    @staticmethod
+    def track_resource_uris(track: ET.Element) -> set[str]:
+        uris: set[str] = set()
+        for attr in ("id",):
+            value = track.attrib.get(attr)
+            if not value:
+                continue
+            normalized = normalize_resource_uri(value)
+            uris.add(normalized)
+            if normalized.endswith("_coverage"):
+                uris.add(normalized[: -len("_coverage")])
+        return uris
+
+    @classmethod
+    def track_matches_resource_uris(cls, track: ET.Element, keep_resource_uris: set[str]) -> bool:
+        if not keep_resource_uris:
+            return False
+        if cls.track_resource_uris(track) & keep_resource_uris:
+            return True
+
+        attribute_key = normalize_resource_uri(track.attrib.get("attributeKey", ""))
+        if attribute_key and attribute_key in keep_resource_uris:
+            return True
+
+        track_id = normalize_resource_uri(track.attrib.get("id", ""))
+        if track_id:
+            for resource_uri in keep_resource_uris:
+                if track_id.startswith(resource_uri + "_"):
+                    return True
+        return False
 
     def track_matches_tech(self, track: ET.Element, tech: str) -> bool:
         return detect_tech(self.track_text(track), tech)
@@ -339,6 +461,63 @@ class SessionSummary:
                     if normalized_path and normalized_path in kept_track_ids:
                         keep = True
 
+                if not keep:
+                    continue
+
+                if normalized_path:
+                    resource.attrib["path"] = normalized_path
+                if normalized_index:
+                    resource.attrib["index"] = normalized_index
+
+                if rtype in {"bam", "cram"}:
+                    inferred = infer_index_uri(normalized_path, rtype)
+                    if inferred and not resource.attrib.get("index"):
+                        resource.attrib["index"] = inferred
+
+                kept_resources.append(resource)
+
+            resources_node[:] = kept_resources
+
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        ET.ElementTree(filtered).write(out_path, encoding="utf-8", xml_declaration=False)
+
+    def write_filtered_session_from_keep_uris(self, keep_resource_uris: set[str], out_path: Path) -> None:
+        filtered = ET.fromstring(ET.tostring(self.tree.getroot(), encoding="unicode"))
+        kept_track_resource_uris: set[str] = set()
+
+        for panel in filtered.findall("Panel"):
+            kept_tracks: list[ET.Element] = []
+            for track in list(panel.findall("Track")):
+                clazz = track.attrib.get("clazz", "")
+                keep = False
+                if "SequenceTrack" in clazz:
+                    keep = True
+                else:
+                    keep = self.track_matches_resource_uris(track, keep_resource_uris)
+
+                if not keep:
+                    continue
+
+                for attr in ("id",):
+                    value = track.attrib.get(attr)
+                    if value:
+                        track.attrib[attr] = normalize_resource_uri(value)
+                kept_track_resource_uris.update(self.track_resource_uris(track) & keep_resource_uris)
+                kept_tracks.append(track)
+            panel[:] = kept_tracks
+
+        resources_node = filtered.find("Resources")
+        if resources_node is not None:
+            kept_resources: list[ET.Element] = []
+            for resource in list(resources_node.findall("Resource")):
+                path = resource.attrib.get("path", "")
+                rtype = (resource.attrib.get("type", "") or "").lower()
+                normalized_path = normalize_resource_uri(path) if path else ""
+                normalized_index = (
+                    normalize_resource_uri(resource.attrib.get("index", "")) if resource.attrib.get("index") else ""
+                )
+
+                keep = normalized_path in keep_resource_uris or normalized_path in kept_track_resource_uris
                 if not keep:
                     continue
 
@@ -484,6 +663,7 @@ def cmd_import(args: argparse.Namespace) -> int:
     ref_session = Path(args.ref_session).resolve()
     mat_session = Path(args.mat_session).resolve()
     pat_session = Path(args.pat_session).resolve()
+    session_manifest = Path(args.session_manifest).resolve() if args.session_manifest else None
     comparison_vcf = Path(args.comparison_vcf).resolve() if args.comparison_vcf else None
     comparison_vcf_index = Path(args.comparison_vcf_index).resolve() if args.comparison_vcf_index else None
 
@@ -492,6 +672,10 @@ def cmd_import(args: argparse.Namespace) -> int:
     for session in [ref_session, mat_session, pat_session]:
         if not session.exists():
             raise CurationError(f"Session XML not found: {session}")
+    if session_manifest:
+        if not session_manifest.exists():
+            raise CurationError(f"Session manifest not found: {session_manifest}")
+        load_session_manifest(session_manifest)
     if comparison_vcf and not comparison_vcf.exists():
         raise CurationError(f"Comparison VCF not found: {comparison_vcf}")
     if comparison_vcf_index and not comparison_vcf_index.exists():
@@ -508,6 +692,7 @@ def cmd_import(args: argparse.Namespace) -> int:
         "ref_session": paths["input_dir"] / ref_session.name,
         "mat_session": paths["input_dir"] / mat_session.name,
         "pat_session": paths["input_dir"] / pat_session.name,
+        "session_manifest": None,
         "comparison_vcf": None,
         "comparison_vcf_index": None,
     }
@@ -515,6 +700,9 @@ def cmd_import(args: argparse.Namespace) -> int:
     shutil.copy2(ref_session, copied["ref_session"])
     shutil.copy2(mat_session, copied["mat_session"])
     shutil.copy2(pat_session, copied["pat_session"])
+    if session_manifest:
+        copied["session_manifest"] = paths["input_dir"] / session_manifest.name
+        shutil.copy2(session_manifest, copied["session_manifest"])
     if comparison_vcf:
         copied["comparison_vcf"] = paths["input_dir"] / comparison_vcf.name
         shutil.copy2(comparison_vcf, copied["comparison_vcf"])
@@ -554,6 +742,7 @@ def cmd_import(args: argparse.Namespace) -> int:
             "ref_session": str(copied["ref_session"]),
             "mat_session": str(copied["mat_session"]),
             "pat_session": str(copied["pat_session"]),
+            "session_manifest": str(copied["session_manifest"]) if copied["session_manifest"] else None,
             "comparison_vcf": str(copied["comparison_vcf"]) if copied["comparison_vcf"] else None,
             "comparison_vcf_index": str(copied["comparison_vcf_index"]) if copied["comparison_vcf_index"] else None,
             "fields": fieldnames,
@@ -723,6 +912,28 @@ def cmd_render(args: argparse.Namespace) -> int:
     if args.include_element_long:
         techs.append("element_long")
 
+    session_manifest_path: Path | None = None
+    if args.session_manifest:
+        session_manifest_path = Path(args.session_manifest).resolve()
+        if not session_manifest_path.exists():
+            raise CurationError(f"Session manifest not found: {session_manifest_path}")
+    elif run_doc.get("inputs", {}).get("session_manifest"):
+        session_manifest_path = Path(run_doc["inputs"]["session_manifest"])
+        if not session_manifest_path.exists():
+            raise CurationError(f"Session manifest not found: {session_manifest_path}")
+
+    manifest_doc: dict[str, Any] | None = None
+    manifest_blueprints: dict[str, str] = {}
+    manifest_keep_uris_by_tech: dict[str, set[str]] = {}
+    if session_manifest_path is not None:
+        manifest_doc = load_session_manifest(session_manifest_path)
+        manifest_blueprints = manifest_blueprints_for_render(args.profile, techs, manifest_doc)
+        manifest_keep_uris_by_tech = {
+            tech: resolve_manifest_keep_uris(manifest_doc, blueprint_id)
+            for tech, blueprint_id in manifest_blueprints.items()
+        }
+        run_doc.setdefault("inputs", {})["session_manifest"] = str(session_manifest_path)
+
     tech_available: dict[tuple[str, str], bool] = {}
     bam_by_view_tech: dict[tuple[str, str], str | None] = {}
 
@@ -734,7 +945,11 @@ def cmd_render(args: argparse.Namespace) -> int:
             if not available:
                 continue
             out_session = paths["derived_sessions_dir"] / f"{view}_{tech}.xml"
-            summary.write_filtered_session(tech, out_session)
+            keep_uris = manifest_keep_uris_by_tech.get(tech)
+            if keep_uris is not None:
+                summary.write_filtered_session_from_keep_uris(keep_uris, out_session)
+            else:
+                summary.write_filtered_session(tech, out_session)
             derived_sessions[(view, tech)] = out_session
 
     tasks: list[RenderTask] = []
@@ -938,6 +1153,8 @@ def cmd_render(args: argparse.Namespace) -> int:
             "complete": complete,
             "failed": failed,
             "tasks": len(tasks),
+            "session_manifest": str(session_manifest_path) if session_manifest_path else None,
+            "manifest_blueprints": manifest_blueprints,
         },
     }
     save_run(run_dir, run_doc)
@@ -1727,6 +1944,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_import.add_argument("--ref-session", required=True)
     p_import.add_argument("--mat-session", required=True)
     p_import.add_argument("--pat-session", required=True)
+    p_import.add_argument("--session-manifest", default=None, help="Optional YAML manifest describing derived session blueprints")
     p_import.add_argument("--comparison-vcf", default=None)
     p_import.add_argument("--comparison-vcf-index", default=None)
     p_import.add_argument("--run-id", required=True)
@@ -1741,6 +1959,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_render = subparsers.add_parser("render", help="Render snapshot artifacts via IGV batch scripts")
     p_render.add_argument("--run-id", required=True)
     p_render.add_argument("--profile", default=PROFILE_PACBIO_CORE)
+    p_render.add_argument(
+        "--session-manifest",
+        default=None,
+        help="Optional YAML manifest override. If omitted, render uses the manifest copied at import time when present.",
+    )
     p_render.add_argument("--include-element-long", action="store_true")
     p_render.add_argument("--workers", type=int, default=2)
     default_igv_cmd = os.getenv("CURATE_SV_IGV") or shutil.which("igv.sh") or shutil.which("igv") or "igv.sh"

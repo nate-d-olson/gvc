@@ -16,6 +16,7 @@ python3 curate_sv.py import \
   --ref-session /path/ref.xml \
   --mat-session /path/mat.xml \
   --pat-session /path/pat.xml \
+  --session-manifest /path/hg002_q100_sources.draft.yaml \
   --comparison-vcf /path/comparison.vcf.gz \
   --comparison-vcf-index /path/comparison.vcf.gz.tbi
 
@@ -27,6 +28,10 @@ python3 curate_sv.py render --run-id demo_run --profile pacbio-core --workers 1 
 
 # Optional element long insert snapshots
 python3 curate_sv.py render --run-id demo_run --profile pacbio-core --include-element-long --workers 4
+
+# Existing runs can opt into manifest-based derived sessions at render time
+python3 curate_sv.py render --run-id demo_run --profile pacbio-core \
+  --session-manifest /path/hg002_q100_sources.draft.yaml
 
 # 3) Curate with AI
 OPENAI_API_KEY=... python3 curate_sv.py curate --run-id demo_run --model gpt-4.1
@@ -64,6 +69,7 @@ python3 curate_sv.py audit --run-id demo_run
 - `render` auto-detects IGV launcher from `CURATE_SV_IGV`, then `igv.sh`, then `igv` on `PATH`.
 - Import fails fast when BAM/CRAM resource paths are neither streamable URLs nor existing local files.
 - Optional comparison callset files can be copied into run inputs via `--comparison-vcf` and `--comparison-vcf-index`.
+- Optional session manifests can be copied into run inputs via `--session-manifest`; current manifest wiring is a narrow pilot for the `pacbio-core` structural-variant flow and uses the `stvar_*_grch38` blueprints to preserve benchmark/context tracks in derived sessions.
 - Batch request files are stored under `batch/requests/`, and ingested outputs under `batch/results/`.
 - `curate-batch` supports `--image-mode data-url` (default) and `--image-mode url` with `--image-url-prefix`.
 

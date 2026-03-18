@@ -1,0 +1,42 @@
+<Session genome="hg38" locus="chr1:900-1300" version="8">
+  <Resources>
+    <Resource index="https://giab-data.s3.amazonaws.com/defrabb_runs/20250117_v0.020_HG002Q100v1.1/results/asm_varcalls/GRCh38_HG002-T2TQ100v1.1-dipz2k/GRCh38_HG2-T2TQ100-V1.1_dipcall-z2k.hap1.bam.bai" path="https://giab-data.s3.amazonaws.com/defrabb_runs/20250117_v0.020_HG002Q100v1.1/results/asm_varcalls/GRCh38_HG002-T2TQ100v1.1-dipz2k/GRCh38_HG2-T2TQ100-V1.1_dipcall-z2k.hap1.bam" type="bam"/>
+    <Resource index="https://giab-data.s3.amazonaws.com/defrabb_runs/20250117_v0.020_HG002Q100v1.1/results/asm_varcalls/GRCh38_HG002-T2TQ100v1.1-dipz2k/GRCh38_HG2-T2TQ100-V1.1_dipcall-z2k.hap2.bam.bai" path="https://giab-data.s3.amazonaws.com/defrabb_runs/20250117_v0.020_HG002Q100v1.1/results/asm_varcalls/GRCh38_HG002-T2TQ100v1.1-dipz2k/GRCh38_HG2-T2TQ100-V1.1_dipcall-z2k.hap2.bam" type="bam"/>
+    <Resource index="https://giab-data.s3.amazonaws.com/defrabb_runs/20250117_v0.020_HG002Q100v1.1/results/draft_benchmarksets/GRCh38_HG002-T2TQ100v1.1-dipz2k_stvar-excluded/GRCh38_HG2-T2TQ100-V1.1_stvar_dipcall-z2k.vcf.gz.tbi" path="https://giab-data.s3.amazonaws.com/defrabb_runs/20250117_v0.020_HG002Q100v1.1/results/draft_benchmarksets/GRCh38_HG002-T2TQ100v1.1-dipz2k_stvar-excluded/GRCh38_HG2-T2TQ100-V1.1_stvar_dipcall-z2k.vcf.gz" type="vcf"/>
+    <Resource path="https://giab-data.s3.amazonaws.com/defrabb_runs/20250117_v0.020_HG002Q100v1.1/results/draft_benchmarksets/GRCh38_HG002-T2TQ100v1.1-dipz2k_stvar-excluded/GRCh38_HG2-T2TQ100-V1.1_stvar_dipcall-z2k.benchmark.bed" type="bed"/>
+    <Resource path="https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/release/references/GRCh38/resources/hg38.repeats.bed.gz" type="bed"/>
+    <Resource path="https://giab-data.s3.amazonaws.com/external_evaluations/20250117_v0.020_HG002Q100v1.1/evaluations/stvar/misc/giab_v1.1_curation/grch38_shadow_svs.bed" type="bed"/>
+    <Resource index="https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/data/AshkenazimTrio/HG002_NA24385_son/PacBio_HiFi-Revio_20231031/HG002_PacBio-HiFi-Revio_20231031_48x_GRCh38-GIABv3.bam.bai" path="https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/data/AshkenazimTrio/HG002_NA24385_son/PacBio_HiFi-Revio_20231031/HG002_PacBio-HiFi-Revio_20231031_48x_GRCh38-GIABv3.bam" type="bam"/>
+    <Resource index="https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/data/AshkenazimTrio/HG002_NA24385_son/Element_AVITI_20240920/HG002_Element-LngInsert_34x_GRCh38-GIABv3.bam.bai" path="https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/data/AshkenazimTrio/HG002_NA24385_son/Element_AVITI_20240920/HG002_Element-LngInsert_34x_GRCh38-GIABv3.bam" type="bam"/>
+  </Resources>
+  <Panel height="170" name="DataPanel" width="1513">
+    <Track attributeKey="GRCh38_HG002-T2TQ100-V1.1_stvar.benchmark.bed" clazz="org.broad.igv.track.FeatureTrack" id="https://giab-data.s3.amazonaws.com/defrabb_runs/20250117_v0.020_HG002Q100v1.1/results/draft_benchmarksets/GRCh38_HG002-T2TQ100v1.1-dipz2k_stvar-excluded/GRCh38_HG2-T2TQ100-V1.1_stvar_dipcall-z2k.benchmark.bed" name="Draft Benchmark Regions 20250117" visible="true"/>
+    <Track attributeKey="GRCh38_HG002-T2TQ100-V1.1_stvar.vcf.gz" clazz="org.broad.igv.variant.VariantTrack" id="https://giab-data.s3.amazonaws.com/defrabb_runs/20250117_v0.020_HG002Q100v1.1/results/draft_benchmarksets/GRCh38_HG002-T2TQ100v1.1-dipz2k_stvar-excluded/GRCh38_HG2-T2TQ100-V1.1_stvar_dipcall-z2k.vcf.gz" name="Draft Benchmark Vars 20250117" visible="true"/>
+    <Track attributeKey="hg002_HiFi_GRCh38.vcf.gz" clazz="org.broad.igv.variant.VariantTrack" id="s3://giab-data/external_evaluations/20250117_v0.020_HG002Q100v1.1/evaluations/stvar/callsets/baylor-hifi/hg002_HiFi_GRCh38.vcf.gz" name="hg002_HiFi_GRCh38.vcf.gz" visible="true"/>
+    <Track attributeKey="hg38.repeats.bed.gz" clazz="org.broad.igv.track.FeatureTrack" id="https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/release/references/GRCh38/resources/hg38.repeats.bed.gz" name="Repeats" visible="true"/>
+    <Track attributeKey="grch38_shadow_svs.bed" clazz="org.broad.igv.track.FeatureTrack" id="https://giab-data.s3.amazonaws.com/external_evaluations/20250117_v0.020_HG002Q100v1.1/evaluations/stvar/misc/giab_v1.1_curation/grch38_shadow_svs.bed" name="Shadow SVs" visible="true"/>
+    <Track clazz="org.broad.igv.track.SequenceTrack" id="Reference sequence" name="Reference sequence" visible="true"/>
+  </Panel>
+  <Panel height="61" name="AssemblyHap1" width="1513">
+    <Track attributeKey="GRCh38_HG2-T2TQ100-V1.1_dipcall-z2k.hap1.bam" clazz="org.broad.igv.sam.AlignmentTrack" id="https://giab-data.s3.amazonaws.com/defrabb_runs/20250117_v0.020_HG002Q100v1.1/results/asm_varcalls/GRCh38_HG002-T2TQ100v1.1-dipz2k/GRCh38_HG2-T2TQ100-V1.1_dipcall-z2k.hap1.bam" name="HG002-T2TQ100-V1.1 Paternal" visible="true">
+      <RenderOptions/>
+    </Track>
+  </Panel>
+  <Panel height="61" name="AssemblyHap2" width="1513">
+    <Track attributeKey="GRCh38_HG2-T2TQ100-V1.1_dipcall-z2k.hap2.bam" clazz="org.broad.igv.sam.AlignmentTrack" id="https://giab-data.s3.amazonaws.com/defrabb_runs/20250117_v0.020_HG002Q100v1.1/results/asm_varcalls/GRCh38_HG002-T2TQ100v1.1-dipz2k/GRCh38_HG2-T2TQ100-V1.1_dipcall-z2k.hap2.bam" name="HG002-T2TQ100-V1.1 Maternal" visible="true">
+      <RenderOptions/>
+    </Track>
+  </Panel>
+  <Panel height="300" name="PacBioPanel" width="1513">
+    <Track attributeKey="HG002_PacBio-HiFi-Revio_20231031_48x_GRCh38-GIABv3.bam Coverage" clazz="org.broad.igv.sam.CoverageTrack" id="https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/data/AshkenazimTrio/HG002_NA24385_son/PacBio_HiFi-Revio_20231031/HG002_PacBio-HiFi-Revio_20231031_48x_GRCh38-GIABv3.bam_coverage" name="HG002 PacBio HiFi 48X Coverage" visible="true"/>
+    <Track attributeKey="HG002_PacBio-HiFi-Revio_20231031_48x_GRCh38-GIABv3.bam" clazz="org.broad.igv.sam.AlignmentTrack" id="https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/data/AshkenazimTrio/HG002_NA24385_son/PacBio_HiFi-Revio_20231031/HG002_PacBio-HiFi-Revio_20231031_48x_GRCh38-GIABv3.bam" name="HG002 PacBio HiFi 48X" visible="true">
+      <RenderOptions/>
+    </Track>
+  </Panel>
+  <Panel height="300" name="ElementPanel" width="1513">
+    <Track attributeKey="HG002_Element-LngInsert_34x_GRCh38-GIABv3.bam Coverage" clazz="org.broad.igv.sam.CoverageTrack" id="https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/data/AshkenazimTrio/HG002_NA24385_son/Element_AVITI_20240920/HG002_Element-LngInsert_34x_GRCh38-GIABv3.bam_coverage" name="HG002 Element Long Insert 34X Coverage" visible="true"/>
+    <Track attributeKey="HG002_Element-LngInsert_34x_GRCh38-GIABv3.bam" clazz="org.broad.igv.sam.AlignmentTrack" id="https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/data/AshkenazimTrio/HG002_NA24385_son/Element_AVITI_20240920/HG002_Element-LngInsert_34x_GRCh38-GIABv3.bam" name="HG002 Element Long Insert 34X" visible="true">
+      <RenderOptions/>
+    </Track>
+  </Panel>
+</Session>

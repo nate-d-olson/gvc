@@ -209,6 +209,75 @@ class CliTestCase(unittest.TestCase):
             self.assertEqual(case["evidence"]["render"]["status"], "complete")
             self.assertTrue(case["evidence"]["evidence_flags"]["element_missing"])
 
+    def test_render_uses_session_manifest_blueprints_when_present(self) -> None:
+        manifest_path = ROOT / "docs" / "hg002_q100_sources.draft.yaml"
+        code = main(
+            [
+                "--runs-dir",
+                str(self.runs_dir),
+                "import",
+                "--run-id",
+                "manifest_render",
+                "--sampled-tsv",
+                str(FIXTURES / "sample_sv.tsv"),
+                "--ref-session",
+                str(FIXTURES / "sample_session_manifest.xml"),
+                "--mat-session",
+                str(FIXTURES / "sample_session_manifest.xml"),
+                "--pat-session",
+                str(FIXTURES / "sample_session_manifest.xml"),
+                "--session-manifest",
+                str(manifest_path),
+            ]
+        )
+        self.assertEqual(code, 0)
+
+        run_dir = self.runs_dir / "manifest_render"
+        run_doc = read_json(run_dir / "run.json")
+        self.assertTrue(run_doc["inputs"]["session_manifest"])
+        self.assertTrue(Path(run_doc["inputs"]["session_manifest"]).exists())
+
+        code = main(
+            [
+                "--runs-dir",
+                str(self.runs_dir),
+                "render",
+                "--run-id",
+                "manifest_render",
+                "--profile",
+                "pacbio-core",
+                "--include-element-long",
+                "--workers",
+                "2",
+                "--igv-cmd",
+                str(self.fake_igv),
+            ]
+        )
+        self.assertEqual(code, 0)
+
+        ref_pacbio = (run_dir / "derived_sessions" / "ref_pacbio.xml").read_text(encoding="utf-8")
+        self.assertIn("Draft Benchmark Regions 20250117", ref_pacbio)
+        self.assertIn("HG002-T2TQ100-V1.1 Paternal", ref_pacbio)
+        self.assertIn("HG002-T2TQ100-V1.1 Maternal", ref_pacbio)
+        self.assertIn("Repeats", ref_pacbio)
+        self.assertIn("Shadow SVs", ref_pacbio)
+        self.assertIn("HG002 PacBio HiFi 48X", ref_pacbio)
+        self.assertNotIn("HG002 Element Long Insert 34X", ref_pacbio)
+
+        ref_element = (run_dir / "derived_sessions" / "ref_element_long.xml").read_text(encoding="utf-8")
+        self.assertIn("Draft Benchmark Regions 20250117", ref_element)
+        self.assertIn("HG002-T2TQ100-V1.1 Paternal", ref_element)
+        self.assertIn("HG002-T2TQ100-V1.1 Maternal", ref_element)
+        self.assertIn("Repeats", ref_element)
+        self.assertIn("Shadow SVs", ref_element)
+        self.assertIn("HG002 Element Long Insert 34X", ref_element)
+        self.assertNotIn("HG002 PacBio HiFi 48X", ref_element)
+
+        updated_run_doc = read_json(run_dir / "run.json")
+        render_summary = updated_run_doc["state"]["render"]["summary"]
+        self.assertEqual(render_summary["manifest_blueprints"]["pacbio"], "stvar_pacbio_grch38")
+        self.assertEqual(render_summary["manifest_blueprints"]["element_long"], "stvar_element_long_grch38")
+
     def test_curate_dry_run_and_export(self) -> None:
         run_dir = self._import_run("dryrun", "sample_session_with_element.xml")
 
