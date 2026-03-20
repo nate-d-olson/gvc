@@ -4,7 +4,7 @@ Status note (March 2026): this file is a design draft, not a description of the 
 
 ## Purpose
 
-This draft translates the current HG002 Q100 GRCh38 curation sessions and the GIAB manual curation guide into an implementation-oriented design for future `sv_curation_cli` expansion.
+This draft translates the current HG002 Q100 GRCh38 curation sessions and the GIAB manual curation guide into an implementation-oriented design for future `giab-variant-curator-agent` expansion.
 
 Goals:
 - support both `small variants` and `structural variants`

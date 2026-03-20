@@ -4,7 +4,7 @@ Guidance for coding agents working in this repository.
 
 ## Project Summary
 
-`sv_curation_cli` is a CLI-first structural variant curation workflow.
+`giab-variant-curator-agent` is a CLI-first structural variant curation workflow. The current Python package name remains `sv_curation_cli`.
 
 Current scope:
 - import discrepancy TSVs and IGV desktop session XML files

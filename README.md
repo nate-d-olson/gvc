@@ -1,6 +1,8 @@
-# SV Curation CLI
+# giab-variant-curator-agent
 
-`sv_curation_cli` is a CLI-first structural variant discrepancy review workflow. The current code imports a sampled discrepancy TSV plus IGV desktop sessions, renders per-view evidence images, runs model-backed curation or OpenAI Batch preparation, and writes evaluation/report/export outputs into a per-run workspace.
+> Exploratory work: this repository is in active development and is not ready for general use yet. If you are interested in contributing, please contact me or create an issue.
+
+`giab-variant-curator-agent` is a CLI-first structural variant discrepancy review workflow. The current implementation lives in the `sv_curation_cli` Python package and imports a sampled discrepancy TSV plus IGV desktop sessions, renders per-view evidence images, runs model-backed curation or OpenAI Batch preparation, and writes evaluation/report/export outputs into a per-run workspace.
 
 ## Current Implementation
 

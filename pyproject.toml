@@ -3,9 +3,9 @@ requires = ["setuptools>=68", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "sv-curation-cli"
+name = "giab-variant-curator-agent"
 version = "0.1.0"
-description = "CLI-first SV curation workflow with IGV batch rendering and AI adjudication"
+description = "Exploratory GIAB variant curator agent with IGV rendering and AI-assisted adjudication"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = ["PyYAML>=6.0", "openai>=1.0.0"]
