@@ -4,7 +4,7 @@ Guidance for coding agents working in this repository.
 
 ## Project Summary
 
-`giab-variant-curator-agent` is a CLI-first structural variant curation workflow. The current Python package name remains `sv_curation_cli`.
+`giab-variant-curator-agent` is a CLI-first structural variant curation workflow. The current Python package name is `gvc`.
 
 Current scope:
 - import discrepancy TSVs and IGV desktop session XML files
@@ -13,7 +13,7 @@ Current scope:
 - run curation via OpenAI, OpenAI Batch, Codex CLI, or `--dry-run`
 - ingest batch results, evaluate runs, generate static HTML dashboards, export TSV/JSONL outputs, audit completeness, and print compact run reports
 
-Primary implementation is in `sv_curation_cli/cli.py`.
+Primary implementation is in `gvc/cli.py`.
 
 ## Core Commands
 
@@ -32,7 +32,7 @@ python3 -m unittest discover -s tests -p 'test_*.py' -v
 Show CLI help:
 
 ```bash
-python3 curate_sv.py --help
+python3 gvc.py --help
 ```
 
 ## Runtime Requirements
@@ -43,13 +43,13 @@ python3 curate_sv.py --help
 - Large remote IGV sessions are more stable with:
 
 ```bash
-python3 curate_sv.py render --igv-heap-gb 16 --workers 1
+python3 gvc.py render --igv-heap-gb 16 --workers 1
 ```
 
 ## Repo Conventions
 
-- `sv_curation_runs/` is runtime state, not source.
-- Older notes may still mention `_runs/`; the current default workspace root is `sv_curation_runs/`.
+- `gvc_runs/` is runtime state, not source.
+- Older notes may still mention previous run-workspace names; the current default workspace root is `gvc_runs/`.
 - `_smoke_runs/`, build outputs, caches, and local test data should not be committed.
 - Keep input data paths configurable through CLI args; do not hardcode local dataset paths in source.
 - Missing `mat` or `pat` coordinates do not make a case fail. Render and curation should use every available coordinate system, and missing haplotype panels should be treated as unavailable evidence rather than negative evidence.

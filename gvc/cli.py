@@ -2781,7 +2781,7 @@ def cmd_curate_batch(args: argparse.Namespace) -> int:
             "metadata": {
                 "run_id": args.run_id,
                 "request_file": request_file.name,
-                "tool": "sv-curation-cli",
+                "tool": "gvc",
             },
         }
         progress(f"curate-batch: creating batch job from input_file_id={input_file_id}")
@@ -4372,8 +4372,8 @@ def cmd_dashboard(args: argparse.Namespace) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="curate-sv", description="CLI-first SV curation workflow")
-    parser.add_argument("--runs-dir", default="./sv_curation_runs", help="Directory to store run workspaces")
+    parser = argparse.ArgumentParser(prog="gvc", description="CLI-first SV curation workflow")
+    parser.add_argument("--runs-dir", default="./gvc_runs", help="Directory to store run workspaces")
     parser.add_argument(
         "--quiet",
         action="store_true",

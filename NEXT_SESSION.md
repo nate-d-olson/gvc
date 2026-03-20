@@ -17,7 +17,7 @@ python3 -m unittest discover -s tests -p 'test_*.py' -v
 - Valid run directory:
 
 ```text
-sv_curation_runs/ucla_manta_codex_cli_20260318
+gvc_runs/ucla_manta_codex_cli_20260318
 ```
 
 - Current run status from `run.json`:
@@ -35,7 +35,7 @@ sv_curation_runs/ucla_manta_codex_cli_20260318
 Start with a small local Codex pilot now that `curate` can checkpoint:
 
 ```bash
-python3 curate_sv.py curate \
+gvc curate \
   --run-id ucla_manta_codex_cli_20260318 \
   --model gpt-5-codex \
   --backend codex-cli \
@@ -45,5 +45,5 @@ python3 curate_sv.py curate \
 ## Things to watch
 
 - If `codex` still errors because of local `model_reasoning_effort = xhigh`, fix `~/.codex/config.toml` or use a wrapper that forces `high`.
-- After the 5-case pilot, inspect `sv_curation_runs/ucla_manta_codex_cli_20260318/state/cases.jsonl` and `run.json` before scaling up.
+- After the 5-case pilot, inspect `gvc_runs/ucla_manta_codex_cli_20260318/state/cases.jsonl` and `run.json` before scaling up.
 - If the decisions still look weak, the next engineering work is better textual evidence packaging and/or a non-IGV alignment-summary tool.

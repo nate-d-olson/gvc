@@ -18,7 +18,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from sv_curation_cli.cli import build_audit, main, read_json, read_jsonl, write_jsonl
+from gvc.cli import build_audit, main, read_json, read_jsonl, write_jsonl
 
 
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -691,7 +691,7 @@ class CliTestCase(unittest.TestCase):
         prior_api_key = os.environ.get("OPENAI_API_KEY")
         os.environ["OPENAI_API_KEY"] = "test-key"
         try:
-            with mock.patch("sv_curation_cli.cli.build_openai_client", return_value=fake_client):
+            with mock.patch("gvc.cli.build_openai_client", return_value=fake_client):
                 code = main(
                     [
                         "--runs-dir",
@@ -794,7 +794,7 @@ class CliTestCase(unittest.TestCase):
         prior_api_key = os.environ.get("OPENAI_API_KEY")
         os.environ["OPENAI_API_KEY"] = "test-key"
         try:
-            with mock.patch("sv_curation_cli.cli.build_openai_client", return_value=fake_client):
+            with mock.patch("gvc.cli.build_openai_client", return_value=fake_client):
                 code = main(
                     [
                         "--runs-dir",
@@ -1178,7 +1178,7 @@ class CliTestCase(unittest.TestCase):
         proc = subprocess.Popen(
             [
                 sys.executable,
-                str(ROOT / "curate_sv.py"),
+                str(ROOT / "gvc.py"),
                 "--runs-dir",
                 str(self.runs_dir),
                 "curate",

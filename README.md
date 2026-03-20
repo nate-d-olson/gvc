@@ -2,7 +2,7 @@
 
 > Exploratory work: this repository is in active development and is not ready for general use yet. If you are interested in contributing, please contact me or create an issue.
 
-`giab-variant-curator-agent` is a CLI-first structural variant discrepancy review workflow. The current implementation lives in the `sv_curation_cli` Python package and imports a sampled discrepancy TSV plus IGV desktop sessions, renders per-view evidence images, runs model-backed curation or OpenAI Batch preparation, and writes evaluation/report/export outputs into a per-run workspace.
+`giab-variant-curator-agent` is a CLI-first structural variant discrepancy review workflow. The current implementation lives in the `gvc` Python package and imports a sampled discrepancy TSV plus IGV desktop sessions, renders per-view evidence images, runs model-backed curation or OpenAI Batch preparation, and writes evaluation/report/export outputs into a per-run workspace.
 
 ## Current Implementation
 
@@ -35,10 +35,10 @@ python3 -m unittest discover -s tests -p 'test_*.py' -v
 Show CLI help:
 
 ```bash
-python3 curate_sv.py --help
+python3 gvc.py --help
 ```
 
-After editable install, the same CLI is also available as `curate-sv`.
+After editable install, the CLI is also available directly as `gvc`.
 
 ## Progress Logging
 
@@ -50,20 +50,20 @@ Examples:
 
 ```bash
 # Default: JSON on stdout, progress on stderr
-python3 curate_sv.py render --run-id demo_run --profile pacbio-core
+gvc render --run-id demo_run --profile pacbio-core
 
 # Silence progress logs for machine-only use
-python3 curate_sv.py --quiet report --run-id demo_run
+gvc --quiet report --run-id demo_run
 
 # Show extra detail while debugging a run
-python3 curate_sv.py --verbose curate --run-id demo_run --model gpt-4.1 --dry-run
+gvc --verbose curate --run-id demo_run --model gpt-4.1 --dry-run
 ```
 
 ## Workflow
 
 ```bash
 # 1) Import run inputs
-python3 curate_sv.py import \
+gvc import \
   --run-id demo_run \
   --sampled-tsv /path/sampled_variant_tbl.tsv \
   --ref-session /path/ref.xml \
@@ -74,79 +74,79 @@ python3 curate_sv.py import \
   --comparison-vcf-index /path/comparison.vcf.gz.tbi
 
 # 2) Render evidence snapshots
-python3 curate_sv.py render --run-id demo_run --profile pacbio-core --workers 4
+gvc render --run-id demo_run --profile pacbio-core --workers 4
 
 # Increase IGV Java heap for heavy remote sessions
-python3 curate_sv.py render --run-id demo_run --profile pacbio-core \
+gvc render --run-id demo_run --profile pacbio-core \
   --workers 1 --igv-heap-gb 16
 
 # Minimal alignment-only render for heavy remote sessions
-python3 curate_sv.py render --run-id demo_run --profile pacbio-core \
+gvc render --run-id demo_run --profile pacbio-core \
   --workers 1 --igv-heap-gb 16 --tech-evidence-only
 
 # Optional Element Long snapshots
-python3 curate_sv.py render --run-id demo_run --profile pacbio-core \
+gvc render --run-id demo_run --profile pacbio-core \
   --include-element-long --workers 4
 
 # Reuse the manifest copied at import time, or override it here
-python3 curate_sv.py render --run-id demo_run --profile pacbio-core \
+gvc render --run-id demo_run --profile pacbio-core \
   --session-manifest /path/hg002_q100_sources.draft.yaml
 
 # 3) Curate with OpenAI Responses API
-OPENAI_API_KEY=... python3 curate_sv.py curate --run-id demo_run --model gpt-4.1
+OPENAI_API_KEY=... gvc curate --run-id demo_run --model gpt-4.1
 
 # 3b) For slower long-running reasoning models, use background mode and polling
-OPENAI_API_KEY=... python3 curate_sv.py curate \
+OPENAI_API_KEY=... gvc curate \
   --run-id demo_run \
   --model gpt-5.4 \
   --background \
   --poll-interval-sec 2
 
 # Local dry-run without API calls
-python3 curate_sv.py curate --run-id demo_run --model gpt-4.1 --dry-run
+gvc curate --run-id demo_run --model gpt-4.1 --dry-run
 
 # Local Codex CLI pilot with per-case checkpointing
-python3 curate_sv.py curate --run-id demo_run \
+gvc curate --run-id demo_run \
   --model gpt-5-codex --backend codex-cli --max-cases 5
 
 # 4) Prepare batch requests for larger runs
-python3 curate_sv.py curate-batch --run-id demo_run --model gpt-4.1
+gvc curate-batch --run-id demo_run --model gpt-4.1
 
 # 5) Submit the prepared batch to OpenAI
-OPENAI_API_KEY=... python3 curate_sv.py curate-batch \
+OPENAI_API_KEY=... gvc curate-batch \
   --run-id demo_run --model gpt-4.1 --submit
 
 # 6) Ingest batch output from the API
-OPENAI_API_KEY=... python3 curate_sv.py ingest-batch-results --run-id demo_run
+OPENAI_API_KEY=... gvc ingest-batch-results --run-id demo_run
 
 # 7) Ingest batch output from a local JSONL file
-python3 curate_sv.py ingest-batch-results --run-id demo_run \
+gvc ingest-batch-results --run-id demo_run \
   --results-jsonl /path/output.jsonl
 
 # 8) Evaluate against adjudicated labels
-python3 curate_sv.py evaluate --run-id demo_run --labels /path/adjudicated_labels.jsonl
+gvc evaluate --run-id demo_run --labels /path/adjudicated_labels.jsonl
 
 # 9) Export results
-python3 curate_sv.py export --run-id demo_run --outdir /tmp/sv_exports --formats tsv,jsonl
+gvc export --run-id demo_run --outdir /tmp/sv_exports --formats tsv,jsonl
 
 # 10) Audit completeness
-python3 curate_sv.py audit --run-id demo_run
+gvc audit --run-id demo_run
 
 # 11) Print a compact run report
-python3 curate_sv.py report --run-id demo_run
+gvc report --run-id demo_run
 
 # 12) Generate a static HTML dashboard for evaluate results
-python3 curate_sv.py dashboard --run-id demo_run
+gvc dashboard --run-id demo_run
 
 # Rebuild the dashboard with an explicit labels file and custom output path
-python3 curate_sv.py dashboard --run-id demo_run \
+gvc dashboard --run-id demo_run \
   --labels /path/adjudicated_labels.jsonl \
   --out /tmp/demo_run_dashboard.html
 ```
 
 ## Run Workspace
 
-By default each run lives under `./sv_curation_runs/<run-id>/`.
+By default each run lives under `./gvc_runs/<run-id>/`.
 
 Important subdirectories:
 - `inputs/`: copied TSV, sessions, optional manifest, optional comparison VCF
