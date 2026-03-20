@@ -5,6 +5,7 @@ import argparse
 import base64
 import csv
 import hashlib
+import importlib
 import json
 import os
 import shlex
@@ -51,6 +52,9 @@ REQUIRED_COLUMNS = [
 DECISIONS = {"benchmark_correct", "comparison_correct", "unsure"}
 PROFILE_PACBIO_CORE = "pacbio-core"
 CURATION_STATUS_SKIPPED = "skipped"
+PROMPT_VERSION_OPENAI = "v4-assembly-aware-haplotype-guidance"
+PROMPT_VERSION_CODEX_CLI = "v4-assembly-aware-haplotype-guidance-codex-cli"
+PROMPT_VERSION_BATCH = "v4-assembly-aware-haplotype-guidance-batch"
 MANIFEST_RESOURCE_SECTIONS = (
     "references",
     "benchmarks",
@@ -74,6 +78,11 @@ ARTIFACT_SPECS = (
 )
 VIEW_LABELS = {"ref": "Reference", "mat": "Maternal", "pat": "Paternal"}
 TECH_LABELS = {"pacbio": "PacBio HiFi", "element_long": "Element Long Insert"}
+PANEL_ASSESSMENT_FIELDS = {
+    "ref": "ref_panel_assessment",
+    "mat": "mat_panel_assessment",
+    "pat": "pat_panel_assessment",
+}
 
 TECH_PATTERNS = {
     "pacbio": [
@@ -91,10 +100,28 @@ TECH_PATTERNS = {
 }
 
 LOCK = threading.Lock()
+OPENAI_BACKGROUND_PENDING_STATUSES = {"queued", "in_progress"}
+LOG_QUIET = False
+LOG_VERBOSE = False
 
 
 class CurationError(RuntimeError):
     pass
+
+
+def configure_progress_logging(*, quiet: bool, verbose: bool) -> None:
+    global LOG_QUIET, LOG_VERBOSE
+    LOG_QUIET = quiet
+    LOG_VERBOSE = verbose
+
+
+def progress(message: str, *, verbose: bool = False) -> None:
+    if LOG_QUIET:
+        return
+    if verbose and not LOG_VERBOSE:
+        return
+    timestamp = datetime.now().astimezone().isoformat(timespec="seconds")
+    print(f"[{timestamp}] {message}", file=sys.stderr, flush=True)
 
 
 def iso_now() -> str:
@@ -150,6 +177,18 @@ def normalize_int(value: str | None, default: int | None = None) -> int | None:
         return default
     try:
         return int(float(text))
+    except ValueError:
+        return default
+
+
+def normalize_float(value: str | None, default: float | None = None) -> float | None:
+    if value is None:
+        return default
+    text = str(value).strip()
+    if not text or text in {".", "NA", "nan", "NaN"}:
+        return default
+    try:
+        return float(text)
     except ValueError:
         return default
 
@@ -313,6 +352,24 @@ def set_case_curation_state(case: dict[str, Any], status: str, *, error: str | N
     case["curation"]["updated_at"] = iso_now()
     case["curation"]["error"] = error
     case["curation"]["result"] = result
+    if status in {"complete", "failed", CURATION_STATUS_SKIPPED}:
+        case["curation"]["response_status"] = None
+
+
+def set_case_curation_running(
+    case: dict[str, Any],
+    *,
+    response_id: str,
+    response_status: str | None,
+    backend: str,
+) -> None:
+    case["curation"]["status"] = "running"
+    case["curation"]["updated_at"] = iso_now()
+    case["curation"]["error"] = None
+    case["curation"]["result"] = None
+    case["curation"]["response_id"] = response_id
+    case["curation"]["response_status"] = response_status
+    case["curation"]["response_backend"] = backend
 
 
 def curation_status_counts(cases: list[dict[str, Any]]) -> dict[str, int]:
@@ -781,6 +838,7 @@ def run_paths(run_dir: Path) -> dict[str, Path]:
         "batches_dir": run_dir / "artifacts" / "batch_scripts",
         "snapshots_dir": run_dir / "artifacts" / "snapshots",
         "fallback_dir": run_dir / "artifacts" / "fallback",
+        "dashboard_dir": run_dir / "artifacts" / "dashboard",
         "batch_root": run_dir / "batch",
         "batch_requests_dir": run_dir / "batch" / "requests",
         "batch_results_dir": run_dir / "batch" / "results",
@@ -851,6 +909,9 @@ def make_case(row: dict[str, str], row_index: int) -> dict[str, Any]:
             "updated_at": None,
             "error": None,
             "result": None,
+            "response_id": None,
+            "response_status": None,
+            "response_backend": None,
         },
     }
     return case
@@ -885,6 +946,11 @@ def cmd_import(args: argparse.Namespace) -> int:
     session_manifest = Path(args.session_manifest).resolve() if args.session_manifest else None
     comparison_vcf = Path(args.comparison_vcf).resolve() if args.comparison_vcf else None
     comparison_vcf_index = Path(args.comparison_vcf_index).resolve() if args.comparison_vcf_index else None
+
+    progress(
+        f"import: starting run={run_id} sampled_tsv={sampled_tsv} "
+        f"session_manifest={'yes' if session_manifest else 'no'} comparison_vcf={'yes' if comparison_vcf else 'no'}"
+    )
 
     if not sampled_tsv.exists():
         raise CurationError(f"Sampled TSV not found: {sampled_tsv}")
@@ -977,11 +1043,14 @@ def cmd_import(args: argparse.Namespace) -> int:
             "render": {"status": "pending", "completed_at": None},
             "curate": {"status": "pending", "completed_at": None},
             "curate_batch": {"status": "pending", "completed_at": None},
+            "evaluate": {"status": "pending", "completed_at": None},
+            "dashboard": {"status": "pending", "completed_at": None},
             "export": {"status": "pending", "completed_at": None},
         },
     }
     save_run(run_dir, run_doc)
 
+    progress(f"import: loaded {len(cases)} cases into run_dir={run_dir}")
     print(json.dumps({"ok": True, "run_id": run_id, "run_dir": str(run_dir), "case_count": len(cases)}, indent=2))
     return 0
 
@@ -1198,7 +1267,8 @@ def cmd_render(args: argparse.Namespace) -> int:
         for view in ["ref", "mat", "pat"]:
             locus = case["loci"].get(view)
             if not locus:
-                render["errors"].append(f"missing locus for view {view}")
+                if view == "ref":
+                    render["errors"].append(f"missing locus for view {view}")
                 continue
 
             # PacBio required
@@ -1277,6 +1347,13 @@ def cmd_render(args: argparse.Namespace) -> int:
     for job in jobs:
         write_batch(job)
 
+    progress(
+        f"render: prepared {len(jobs)} IGV job(s) for {len(tasks)} snapshot(s) across {len(cases)} case(s) "
+        f"(workers={max(1, args.workers)}, include_element_long={args.include_element_long}, force={args.force})"
+    )
+    if not jobs:
+        progress("render: no new IGV jobs were required; existing snapshots will be reused")
+
     def run_job(job: RenderBatchJob) -> dict[str, Any]:
         attempts = 0
         error = None
@@ -1302,6 +1379,7 @@ def cmd_render(args: argparse.Namespace) -> int:
                         "ok": True,
                         "attempts": attempts,
                         "error": None,
+                        "snapshots_present": present,
                         "stdout": stdout,
                         "stderr": stderr,
                     }
@@ -1316,6 +1394,7 @@ def cmd_render(args: argparse.Namespace) -> int:
             "ok": False,
             "attempts": attempts,
             "error": error,
+            "snapshots_present": sum(1 for path in expected_paths if path.exists()),
             "stdout": stdout,
             "stderr": stderr,
         }
@@ -1325,9 +1404,16 @@ def cmd_render(args: argparse.Namespace) -> int:
     if jobs:
         with ThreadPoolExecutor(max_workers=max(1, args.workers)) as executor:
             futures = [executor.submit(run_job, job) for job in jobs]
+            completed_jobs = 0
             for future in as_completed(futures):
                 result = future.result()
                 job: RenderBatchJob = result["job"]
+                completed_jobs += 1
+                status_label = "ok" if result["ok"] else "failed"
+                progress(
+                    f"render: job {completed_jobs}/{len(jobs)} {job.view}/{job.tech} {status_label} "
+                    f"after {result['attempts']} attempt(s); snapshots={result['snapshots_present']}/{len(job.tasks)}"
+                )
 
                 for task in job.tasks:
                     case = case_by_id[task.case_id]
@@ -1350,6 +1436,10 @@ def cmd_render(args: argparse.Namespace) -> int:
                             timeout_sec=max(10, args.timeout_sec // 2),
                         )
                         fallback_info = {"ok": ok, "message": msg, "path": str(fallback_path)}
+                        progress(
+                            f"render: fallback {task.case_id} {task.snapshot_key} -> {fallback_info['message']}",
+                            verbose=True,
+                        )
 
                     render["errors"].append(
                         f"{task.snapshot_key}: {result['error']}"
@@ -1361,11 +1451,7 @@ def cmd_render(args: argparse.Namespace) -> int:
 
     for case in cases:
         render = case["evidence"]["render"]
-        missing_required: list[str] = []
-        for key in ["ref_pacbio", "mat_pacbio", "pat_pacbio"]:
-            path = case["evidence"]["artifacts"].get(key)
-            if not path or not Path(path).exists():
-                missing_required.append(key)
+        missing_required = missing_required_artifacts_for_case(case)
 
         if missing_required:
             render["status"] = "failed"
@@ -1379,6 +1465,7 @@ def cmd_render(args: argparse.Namespace) -> int:
     save_cases(run_dir, cases)
 
     complete = sum(1 for case in cases if case["evidence"]["render"]["status"] == "complete")
+    partial = sum(1 for case in cases if case["evidence"]["render"]["status"] == "partial")
     failed = sum(1 for case in cases if case["evidence"]["render"]["status"] == "failed")
 
     run_doc["updated_at"] = iso_now()
@@ -1398,6 +1485,9 @@ def cmd_render(args: argparse.Namespace) -> int:
     }
     save_run(run_dir, run_doc)
 
+    progress(
+        f"render: completed run={args.run_id} complete={complete} partial={partial} failed={failed} tasks={len(tasks)}"
+    )
     print(json.dumps(run_doc["state"]["render"], indent=2))
     return 0
 
@@ -1451,14 +1541,227 @@ def decision_json_schema() -> dict[str, Any]:
                     "type": "string",
                     "enum": sorted(list(DECISIONS)),
                 },
+                "ref_panel_assessment": {"type": "string", "minLength": 12},
+                "mat_panel_assessment": {"type": "string", "minLength": 12},
+                "pat_panel_assessment": {"type": "string", "minLength": 12},
                 "rationale_text": {"type": "string", "minLength": 20},
                 "evidence_summary": {"type": "string", "minLength": 10},
                 "confidence_note": {"type": "string", "minLength": 3},
             },
-            "required": ["decision", "rationale_text", "evidence_summary", "confidence_note"],
+            "required": [
+                "decision",
+                "ref_panel_assessment",
+                "mat_panel_assessment",
+                "pat_panel_assessment",
+                "rationale_text",
+                "evidence_summary",
+                "confidence_note",
+            ],
             "additionalProperties": False,
         },
     }
+
+
+def parse_info_field(info: str) -> dict[str, str]:
+    parsed: dict[str, str] = {}
+    for token in str(info or "").split(";"):
+        token = token.strip()
+        if not token:
+            continue
+        if "=" in token:
+            key, value = token.split("=", 1)
+            key = key.strip()
+            if key:
+                parsed[key] = value.strip()
+        else:
+            parsed[token] = "true"
+    return parsed
+
+
+def short_text(value: str | None, limit: int = 80) -> str:
+    text = str(value or "").strip()
+    if len(text) <= limit:
+        return text
+    return text[: max(0, limit - 3)].rstrip() + "..."
+
+
+def discrepancy_direction_label(unique_to: str) -> str:
+    value = str(unique_to or "").strip().lower()
+    if value == "benchmark":
+        return "benchmark-only call"
+    if value == "comparison":
+        return "comparison-only call"
+    return value or "unknown discrepancy direction"
+
+
+def artifact_required_for_case(case: dict[str, Any], spec: dict[str, Any]) -> bool:
+    if not spec.get("required"):
+        return False
+    view = str(spec.get("view", "")).strip()
+    if view == "ref":
+        return True
+    return bool(case.get("loci", {}).get(view))
+
+
+def missing_required_artifacts_for_case(case: dict[str, Any]) -> list[str]:
+    missing: list[str] = []
+    for spec in ARTIFACT_SPECS:
+        if not artifact_required_for_case(case, spec):
+            continue
+        artifact_key = str(spec["artifact_key"])
+        path = case["evidence"]["artifacts"].get(artifact_key)
+        if not path or not Path(path).exists():
+            missing.append(artifact_key)
+    return missing
+
+
+def build_unavailable_haplotype_panels(case: dict[str, Any]) -> list[dict[str, Any]]:
+    input_row = case.get("input", {})
+    ref_chrom = str(input_row.get("GRCh38_chr") or input_row.get("CHROM") or "").strip().lower()
+    sex_chrom_context = ref_chrom in {"x", "y", "chrx", "chry"}
+    panels: list[dict[str, Any]] = []
+    for view in ["mat", "pat"]:
+        if case.get("loci", {}).get(view):
+            continue
+        note = (
+            f"No {VIEW_LABELS[view].lower()} assembly-space coordinates were provided in the input TSV. "
+            "Treat this as unavailable evidence, not as evidence against the event."
+        )
+        if sex_chrom_context:
+            note += " This can be expected for sex-chromosome loci."
+        else:
+            note += " This can happen for sex-chromosome or unresolved-haplotype loci."
+        panels.append(
+            {
+                "view": view,
+                "view_label": VIEW_LABELS[view],
+                "reason": note,
+            }
+        )
+    return panels
+
+
+def build_panel_interpretation_guide(case: dict[str, Any]) -> dict[str, str]:
+    guide = {
+        "ref_panel": (
+            "Use the ref panel to inspect read support and context at the reference-space locus."
+        ),
+        "assembly_haplotype_panels": (
+            "In mat and pat assembly-space panels, clean read alignments support the assembly haplotype itself and, "
+            "when consistent with the labeled context tracks, can support the benchmark call for that haplotype."
+        ),
+    }
+    if build_unavailable_haplotype_panels(case):
+        guide["unavailable_haplotype_panels"] = (
+            "If a mat or pat panel is unavailable because no coordinates were provided, mention that explicitly and do not "
+            "treat the missing panel as negative evidence."
+        )
+    return guide
+
+
+def default_panel_assessment_text(case: dict[str, Any], view: str) -> str:
+    view_label = VIEW_LABELS[view]
+    locus = case.get("loci", {}).get(view)
+    if not locus:
+        if view == "ref":
+            return "No reference-space coordinates were provided, so the ref panel is unavailable in this run."
+        return (
+            f"No {view_label.lower()} assembly-space coordinates were provided, so the {view} panel is unavailable in this run."
+        )
+    if view == "ref":
+        return "Reference panel assessment was not provided by this result payload."
+    return f"{view_label} panel assessment was not provided by this result payload."
+
+
+def normalize_decision_payload(case: dict[str, Any], result: dict[str, Any]) -> dict[str, Any]:
+    normalized = dict(result)
+    for view, field in PANEL_ASSESSMENT_FIELDS.items():
+        text = str(normalized.get(field, "")).strip()
+        normalized[field] = text or default_panel_assessment_text(case, view)
+    return normalized
+
+
+def build_case_context_summary(case: dict[str, Any], track_mode: str | None) -> dict[str, Any]:
+    info = case["input"]
+    parsed_info = parse_info_field(info.get("INFO", ""))
+    sv_size_bp = normalize_int(info.get("SVLEN"))
+    repeat_context: dict[str, Any] = {
+        "tandem_repeat_annotation": info.get("TR_anno", ""),
+        "has_trf_annotation": "TRF" in parsed_info,
+    }
+    if parsed_info.get("TRFperiod"):
+        repeat_context["trf_period_bp"] = normalize_int(parsed_info.get("TRFperiod"))
+    if parsed_info.get("TRFcopies"):
+        repeat_context["trf_copies"] = normalize_float(parsed_info.get("TRFcopies"))
+    if parsed_info.get("TRFrepeat"):
+        repeat_context["trf_repeat_motif"] = short_text(parsed_info.get("TRFrepeat"), limit=48)
+
+    difficulty_flags: list[str] = []
+    tr_anno = str(info.get("TR_anno", "")).strip().lower()
+    if tr_anno and tr_anno != "nontr":
+        difficulty_flags.append("tandem_repeat_locus")
+    lcr = normalize_float(parsed_info.get("LCR"))
+    if lcr is not None and lcr >= 0.9:
+        difficulty_flags.append("high_low_complexity_content")
+    remap = str(parsed_info.get("REMAP", "")).strip().lower()
+    if remap and remap not in {"none", "na"}:
+        difficulty_flags.append(f"remap_context:{remap}")
+    if "TRF" in parsed_info:
+        difficulty_flags.append("trf_overlap")
+
+    return {
+        "discrepancy_direction": discrepancy_direction_label(info.get("unique_to", "")),
+        "sv_type": info.get("SVTYPE", ""),
+        "sv_size_bp": abs(sv_size_bp) if sv_size_bp is not None else None,
+        "sv_category": info.get("sv_cat", ""),
+        "repeat_context": repeat_context,
+        "difficulty_flags": difficulty_flags,
+        "selected_info_fields": {
+            key: parsed_info[key]
+            for key in ["LCR", "REMAP", "StartDistance", "TRFdiff", "TRFperiod", "TRFcopies"]
+            if key in parsed_info
+        },
+        "track_mode": track_mode or "full",
+    }
+
+
+def build_analysis_checklist(case: dict[str, Any], track_mode: str | None) -> list[str]:
+    info = case["input"]
+    parsed_info = parse_info_field(info.get("INFO", ""))
+    lcr = normalize_float(parsed_info.get("LCR"))
+    remap = str(parsed_info.get("REMAP", "")).strip().lower()
+    unavailable_haplotype_panels = build_unavailable_haplotype_panels(case)
+    checklist = [
+        "Assess the ref, mat, and pat panels separately before making a final decision, and state what each panel supports or fails to support.",
+        "Use haplotype-resolved evidence explicitly: support on only one of mat or pat can still support a real heterozygous event; support on both haplotypes is evidence for a shared or homozygous event; support on neither haplotype weakens the call.",
+        "For mat and pat assembly-space panels, clean read alignments support the assembly haplotype itself. In those panels, use labeled variant/context tracks, or the absence of a variant in a clean panel, to decide whether that haplotype differs from reference or looks reference-like.",
+        "Treat the decision as benchmark_correct when the benchmark-only explanation fits the combined evidence better than the comparison-only explanation, and comparison_correct when the opposite is true.",
+        "If the visible evidence is noisy, contradictory, or too weak to distinguish the two explanations, choose unsure.",
+    ]
+    if unavailable_haplotype_panels:
+        checklist.append(
+            "If a maternal or paternal panel is unavailable because no coordinates were provided, say that explicitly and base the decision on the remaining panels. Do not treat an unavailable haplotype panel as evidence against the event."
+        )
+
+    tr_anno = str(info.get("TR_anno", "")).strip().lower()
+    if tr_anno and tr_anno != "nontr" or "TRF" in parsed_info:
+        checklist.append(
+            "This locus has repeat context. Small breakpoint shifts inside the repeat can still represent the same underlying event, so focus on event presence, approximate size, haplotype consistency, and whether the assembly-supported panel carries the event rather than exact breakpoint placement."
+        )
+
+    if (remap and remap not in {"none", "na"}) or (lcr is not None and lcr >= 0.9):
+        checklist.append(
+            "This locus may be prone to alignment ambiguity or low-complexity artifacts. Distinguish broad, consistent read support from isolated noisy reads or unstable split-read placement."
+        )
+
+    if track_mode == "tech_evidence_only":
+        checklist.append(
+            "This run used tech_evidence_only snapshots. Do not infer biological absence from missing context tracks; rely on the alignments, coverage, reference sequence, and any text summaries that were provided."
+        )
+    else:
+        checklist.append("Use context tracks when they are visible, especially repeat or benchmark annotations that explain why the locus is difficult.")
+
+    return checklist
 
 
 def get_system_prompt() -> str:
@@ -1469,7 +1772,14 @@ def get_system_prompt() -> str:
         "Each evidence image is preceded by a text label describing view, technology, locus, artifact key, and blueprint. "
         "Use those labels explicitly instead of relying on image order alone. "
         "Compare ref, mat, and pat evidence separately, then reconcile them into a single decision. "
-        "If evidence is conflicting or low quality, choose unsure."
+        "Explicitly reason about whether the event is supported on neither, one, or both haplotypes. "
+        "In mat and pat assembly-space panels, clean read alignments support the assembly haplotype itself. Use labeled variant or context tracks, or their absence in a clean panel, to decide whether that haplotype differs from reference or looks reference-like. "
+        "If a maternal or paternal locus is missing from the input, that panel is unavailable evidence rather than evidence against the event. "
+        "Return separate ref_panel_assessment, mat_panel_assessment, and pat_panel_assessment fields. Each one should be a concise, panel-specific statement, and unavailable panels should be called out explicitly. "
+        "In repeat-heavy or low-complexity loci, tolerate breakpoint wobble if the same underlying event is still supported. "
+        "Prefer unsure when the evidence could be explained by sequencing or alignment artifacts. "
+        "The rationale_text should mention ref, mat, and pat, including explicitly noting any unavailable haplotype panel. "
+        "The evidence_summary should name the decisive panels or explain why no panel was decisive."
     )
 
 
@@ -1500,17 +1810,17 @@ def collect_case_evidence(
             "technology": spec["technology"],
             "technology_label": TECH_LABELS[spec["technology"]],
             "locus": case["loci"].get(spec["view"]),
-            "required": spec["required"],
+            "required": artifact_required_for_case(case, spec),
             "blueprint_id": blueprint_id,
             "path": str(Path(path)) if path else None,
         }
 
         if not path or not Path(path).exists():
-            if spec["required"]:
+            if evidence_item["required"]:
                 missing.append(artifact_key)
             continue
 
-        if spec["required"]:
+        if evidence_item["required"]:
             required_items.append(evidence_item)
         else:
             optional_items.append(evidence_item)
@@ -1518,11 +1828,25 @@ def collect_case_evidence(
     return required_items, optional_items, missing
 
 
-def build_case_user_text(case: dict[str, Any], evidence_items: list[dict[str, Any]]) -> str:
+def build_case_user_text(
+    case: dict[str, Any],
+    evidence_items: list[dict[str, Any]],
+    track_mode: str | None = None,
+) -> str:
+    unavailable_haplotype_panels = build_unavailable_haplotype_panels(case)
     payload = {
         "case_id": case["case_id"],
+        "case_summary": build_case_context_summary(case, track_mode),
         "loci": case["loci"],
         "input": case["input"],
+        "panel_interpretation_guide": build_panel_interpretation_guide(case),
+        "unavailable_haplotype_panels": unavailable_haplotype_panels,
+        "expected_output_fields": {
+            "ref_panel_assessment": "One concise statement describing what the ref panel supports or fails to support.",
+            "mat_panel_assessment": "One concise statement describing what the maternal assembly-space panel supports, or that it is unavailable.",
+            "pat_panel_assessment": "One concise statement describing what the paternal assembly-space panel supports, or that it is unavailable.",
+            "rationale_text": "A synthesis that reconciles ref, mat, and pat into a final decision.",
+        },
         "evidence_panels": [
             {
                 "artifact_key": item["artifact_key"],
@@ -1534,9 +1858,13 @@ def build_case_user_text(case: dict[str, Any], evidence_items: list[dict[str, An
             }
             for item in evidence_items
         ],
+        "analysis_checklist": build_analysis_checklist(case, track_mode),
         "instructions": (
             "Assess whether sequencing evidence supports the benchmark callset or comparison callset for this discrepancy. "
-            "Use the labeled evidence panels explicitly, compare ref/mat/pat separately, and ground the decision in visible alignment evidence plus contextual tracks."
+            "Use the labeled evidence panels explicitly, compare ref/mat/pat separately, and ground the decision in visible alignment evidence plus contextual tracks. "
+            "For mat and pat assembly-space panels, treat clean read alignments as support for the assembly haplotype, then use the variant/context tracks or their absence to judge whether that haplotype carries a non-reference event. "
+            "If a haplotype panel is unavailable because the TSV did not provide coordinates, note that explicitly and do not collapse it into a generic negative-evidence statement. "
+            "Do not rely on image ordering alone, and do not collapse the haplotype-resolved views into a single generic statement."
         ),
     }
     return json.dumps(payload, ensure_ascii=False)
@@ -1548,6 +1876,7 @@ def build_evidence_label_text(item: dict[str, Any]) -> str:
         f"view={item['view']}",
         f"technology={item['technology_label']}",
         f"locus={item['locus'] or 'unknown'}",
+        "panel_semantics=assembly_haplotype" if item["view"] in {"mat", "pat"} else "panel_semantics=reference_space",
     ]
     if item.get("blueprint_id"):
         parts.append(f"blueprint={item['blueprint_id']}")
@@ -1567,10 +1896,13 @@ def build_evidence_content_items(
 def validate_decision_payload(result: dict[str, Any]) -> None:
     decision = result.get("decision")
     rationale = str(result.get("rationale_text", "")).strip()
+    panel_assessments = [str(result.get(field, "")).strip() for field in PANEL_ASSESSMENT_FIELDS.values()]
     if decision not in DECISIONS:
         raise CurationError(f"Invalid decision from model: {decision}")
     if not rationale:
         raise CurationError("Model returned empty rationale_text")
+    if not all(panel_assessments):
+        raise CurationError("Model returned empty panel assessment text")
 
 
 def build_case_curation_result(
@@ -1580,10 +1912,15 @@ def build_case_curation_result(
     evidence_items: list[dict[str, Any]],
     backend: str = "openai",
     prompt_version: str = "v1",
+    response_id: str | None = None,
 ) -> dict[str, Any]:
+    result = normalize_decision_payload(case, result)
     validate_decision_payload(result)
-    return {
+    payload = {
         "decision": result.get("decision"),
+        "ref_panel_assessment": str(result.get("ref_panel_assessment", "")).strip(),
+        "mat_panel_assessment": str(result.get("mat_panel_assessment", "")).strip(),
+        "pat_panel_assessment": str(result.get("pat_panel_assessment", "")).strip(),
         "rationale_text": str(result.get("rationale_text", "")).strip(),
         "evidence_summary": str(result.get("evidence_summary", "")).strip(),
         "confidence_note": str(result.get("confidence_note", "")).strip(),
@@ -1603,11 +1940,15 @@ def build_case_curation_result(
             }
             for item in evidence_items
         ],
+        "unavailable_haplotype_panels": build_unavailable_haplotype_panels(case),
         "backend": backend,
         "model": model,
         "prompt_version": prompt_version,
         "created_at": iso_now(),
     }
+    if response_id:
+        payload["response_id"] = response_id
+    return payload
 
 
 def build_chat_completion_payload(model: str, system_prompt: str, user_text: str, content_items: list[dict[str, Any]]) -> dict[str, Any]:
@@ -1620,6 +1961,50 @@ def build_chat_completion_payload(model: str, system_prompt: str, user_text: str
         "response_format": {"type": "json_schema", "json_schema": decision_json_schema()},
         "temperature": 0,
     }
+
+
+def build_responses_text_config() -> dict[str, Any]:
+    return {
+        "format": {
+            "type": "json_schema",
+            **decision_json_schema(),
+        }
+    }
+
+
+def build_responses_input(system_prompt: str, user_text: str, evidence_items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    user_content: list[dict[str, Any]] = [{"type": "input_text", "text": user_text}]
+    for item in evidence_items:
+        user_content.append({"type": "input_text", "text": build_evidence_label_text(item)})
+        user_content.append(
+            {
+                "type": "input_image",
+                "image_url": _encode_image_data_url(Path(str(item["path"]))),
+            }
+        )
+
+    return [
+        {"role": "system", "content": system_prompt},
+        {"role": "user", "content": user_content},
+    ]
+
+
+def build_openai_client(api_key: str, api_base: str, timeout_sec: int) -> Any:
+    try:
+        openai_mod = importlib.import_module("openai")
+    except ImportError as exc:
+        raise CurationError(
+            "The openai Python package is required for --backend=openai. Install project dependencies first."
+        ) from exc
+
+    client_kwargs: dict[str, Any] = {
+        "api_key": api_key,
+        "timeout": timeout_sec,
+        "max_retries": 2,
+    }
+    if api_base:
+        client_kwargs["base_url"] = api_base
+    return openai_mod.OpenAI(**client_kwargs)
 
 
 def openai_json_request(api_key: str, api_base: str, endpoint: str, payload: dict[str, Any], timeout_sec: int) -> dict[str, Any]:
@@ -1718,35 +2103,131 @@ def openai_upload_batch_file(api_key: str, api_base: str, file_path: Path, timeo
     return json.loads(body)
 
 
-def call_openai_chat(
-    api_key: str,
+def parse_openai_response_text(response: Any) -> dict[str, Any]:
+    output_text = str(getattr(response, "output_text", "") or "").strip()
+    if output_text:
+        return json.loads(output_text)
+
+    model_dump = getattr(response, "model_dump", None)
+    if callable(model_dump):
+        return _extract_openai_json(model_dump())
+
+    raise CurationError("OpenAI response missing output_text")
+
+
+def format_openai_response_error(response: Any) -> str:
+    status = str(getattr(response, "status", "") or "").strip() or "unknown"
+    error = getattr(response, "error", None)
+    incomplete = getattr(response, "incomplete_details", None)
+    details = []
+    if error:
+        details.append(json.dumps(error, ensure_ascii=False, default=str))
+    if incomplete:
+        details.append(json.dumps(incomplete, ensure_ascii=False, default=str))
+    if details:
+        return f"OpenAI response finished with status={status}: " + " | ".join(details)
+    return f"OpenAI response finished with status={status}"
+
+
+def poll_openai_response(client: Any, response: Any, poll_interval_sec: float, *, progress_label: str | None = None) -> Any:
+    status = str(getattr(response, "status", "") or "").strip()
+    response_id = str(getattr(response, "id", "") or "").strip()
+    started = time.monotonic()
+    last_progress = started
+    poll_count = 0
+
+    if progress_label:
+        progress(
+            f"{progress_label} waiting on OpenAI response_id={response_id} "
+            f"(status={status}, poll_interval={poll_interval_sec:.1f}s)"
+        )
+
+    while status in OPENAI_BACKGROUND_PENDING_STATUSES:
+        time.sleep(max(0.0, poll_interval_sec))
+        response = client.responses.retrieve(str(getattr(response, "id")))
+        poll_count += 1
+        status = str(getattr(response, "status", "") or "").strip()
+        now = time.monotonic()
+        if progress_label and status in OPENAI_BACKGROUND_PENDING_STATUSES and now - last_progress >= 30.0:
+            progress(
+                f"{progress_label} still waiting on response_id={response_id} after {int(now - started)}s "
+                f"(status={status}, polls={poll_count})",
+                verbose=True,
+            )
+            last_progress = now
+
+    if progress_label:
+        progress(
+            f"{progress_label} OpenAI response_id={response_id} reached status={status or 'unknown'} "
+            f"after {int(time.monotonic() - started)}s"
+        )
+    return response
+
+
+def create_openai_response(
+    client: Any,
     model: str,
     system_prompt: str,
     user_text: str,
     evidence_items: list[dict[str, Any]],
-    timeout_sec: int,
-    api_base: str,
+    *,
+    background: bool,
+    existing_response_id: str | None = None,
+) -> Any:
+    if existing_response_id:
+        return client.responses.retrieve(existing_response_id)
+    payload = {
+        "model": model,
+        "input": build_responses_input(system_prompt, user_text, evidence_items),
+        "text": build_responses_text_config(),
+    }
+    if background:
+        payload["background"] = True
+        payload["store"] = True
+    return client.responses.create(**payload)
+
+
+def finalize_openai_response(
+    response: Any,
+    client: Any,
+    poll_interval_sec: float,
+    *,
+    progress_label: str | None = None,
+) -> tuple[dict[str, Any], str]:
+    response_id = str(getattr(response, "id", "") or "").strip()
+    if not response_id:
+        raise CurationError("OpenAI Responses API did not return a response id")
+
+    if str(getattr(response, "status", "") or "").strip() in OPENAI_BACKGROUND_PENDING_STATUSES:
+        response = poll_openai_response(client, response, poll_interval_sec, progress_label=progress_label)
+
+    status = str(getattr(response, "status", "") or "").strip()
+    if status and status != "completed":
+        raise CurationError(format_openai_response_error(response))
+
+    result = parse_openai_response_text(response)
+    return result, response_id
+
+
+def build_batch_chat_completion_payload(
+    model: str,
+    system_prompt: str,
+    user_text: str,
+    content_items: list[dict[str, Any]],
 ) -> dict[str, Any]:
-    content = build_evidence_content_items(
-        evidence_items,
-        lambda item: {
-            "type": "image_url",
-            "image_url": {"url": _encode_image_data_url(Path(str(item["path"])))},
-        },
-    )
-    payload = build_chat_completion_payload(
+    return build_chat_completion_payload(
         model=model,
         system_prompt=system_prompt,
         user_text=user_text,
-        content_items=content,
+        content_items=content_items,
     )
-    parsed = openai_json_request(api_key, api_base, "/chat/completions", payload, timeout_sec)
-    result = _extract_openai_json(parsed)
-    validate_decision_payload(result)
-    return result
 
 
-def build_codex_exec_prompt(case: dict[str, Any], evidence_items: list[dict[str, Any]]) -> str:
+def build_codex_exec_prompt(
+    case: dict[str, Any],
+    evidence_items: list[dict[str, Any]],
+    track_mode: str | None = None,
+) -> str:
     lines = [
         get_system_prompt(),
         "",
@@ -1754,7 +2235,7 @@ def build_codex_exec_prompt(case: dict[str, Any], evidence_items: list[dict[str,
         "Do not run shell commands or modify files.",
         "",
         "Case payload:",
-        build_case_user_text(case, evidence_items),
+        build_case_user_text(case, evidence_items, track_mode=track_mode),
         "",
         "Attached images are in this exact order:",
     ]
@@ -1769,12 +2250,14 @@ def call_codex_cli(
     case: dict[str, Any],
     evidence_items: list[dict[str, Any]],
     run_dir: Path,
+    track_mode: str | None,
+    reasoning_effort: str | None,
     timeout_sec: int,
 ) -> dict[str, Any]:
     if shutil.which(codex_cmd) is None and not Path(codex_cmd).exists():
         raise CurationError(f"Codex CLI command not found: {codex_cmd}")
 
-    prompt = build_codex_exec_prompt(case, evidence_items)
+    prompt = build_codex_exec_prompt(case, evidence_items, track_mode=track_mode)
     with tempfile.TemporaryDirectory(prefix="curate_sv_codex_") as tmpdir:
         tmp = Path(tmpdir)
         schema_path = tmp / "decision_schema.json"
@@ -1793,11 +2276,17 @@ def call_codex_cli(
             str(run_dir),
             "-m",
             model,
-            "--output-schema",
-            str(schema_path),
-            "-o",
-            str(output_path),
         ]
+        if reasoning_effort:
+            cmd.extend(["-c", f"model_reasoning_effort={json.dumps(reasoning_effort)}"])
+        cmd.extend(
+            [
+                "--output-schema",
+                str(schema_path),
+                "-o",
+                str(output_path),
+            ]
+        )
         for item in evidence_items:
             cmd.extend(["-i", str(item["path"])])
         cmd.append("-")
@@ -1827,11 +2316,10 @@ def call_codex_cli(
         except json.JSONDecodeError as exc:
             raise CurationError(f"Codex CLI returned invalid JSON: {exc}") from exc
 
-    validate_decision_payload(result)
     return result
 
 
-def dry_run_decision(case: dict[str, Any]) -> dict[str, Any]:
+def dry_run_decision(case: dict[str, Any], evidence_items: list[dict[str, Any]]) -> dict[str, Any]:
     unique_to = str(case["input"].get("unique_to", "")).strip().lower()
     if unique_to == "comparison":
         decision = "benchmark_correct"
@@ -1839,11 +2327,29 @@ def dry_run_decision(case: dict[str, Any]) -> dict[str, Any]:
         decision = "comparison_correct"
     else:
         decision = "unsure"
+    available_artifacts = ", ".join(item["artifact_key"] for item in evidence_items) or "none"
+    unavailable_haplotype_panels = build_unavailable_haplotype_panels(case)
+    unavailable_note = ""
+    if unavailable_haplotype_panels:
+        unavailable_note = " Unavailable haplotype panels: " + ", ".join(
+            panel["view"] for panel in unavailable_haplotype_panels
+        ) + "."
 
     return {
         "decision": decision,
+        "ref_panel_assessment": "Dry-run placeholder: the ref panel was available but not interpreted by a model.",
+        "mat_panel_assessment": (
+            "Dry-run placeholder: the maternal assembly-space panel was available but not interpreted by a model."
+            if case.get("loci", {}).get("mat")
+            else default_panel_assessment_text(case, "mat")
+        ),
+        "pat_panel_assessment": (
+            "Dry-run placeholder: the paternal assembly-space panel was available but not interpreted by a model."
+            if case.get("loci", {}).get("pat")
+            else default_panel_assessment_text(case, "pat")
+        ),
         "rationale_text": "Dry-run heuristic decision based on unique_to label. Replace by model-backed output in production runs.",
-        "evidence_summary": "Labeled ref/mat/pat snapshot bundle was provided to the curation engine.",
+        "evidence_summary": f"Available labeled evidence panels: {available_artifacts}.{unavailable_note}",
         "confidence_note": "dry-run",
     }
 
@@ -1862,16 +2368,36 @@ def cmd_curate(args: argparse.Namespace) -> int:
 
     if args.backend == "openai" and not args.dry_run and not api_key:
         raise CurationError(f"Environment variable {args.api_key_env} is required unless --dry-run is used")
+    if args.background and args.backend != "openai" and not args.dry_run:
+        raise CurationError("--background is only supported with --backend=openai")
+    if args.poll_interval_sec < 0:
+        raise CurationError("--poll-interval-sec must be >= 0")
 
     system_prompt = get_system_prompt()
     render_summary = run_doc.get("state", {}).get("render", {}).get("summary", {}) or {}
     blueprint_by_artifact = render_summary.get("artifact_blueprints", {}) or {}
     blueprint_by_tech = render_summary.get("manifest_blueprints", {}) or {}
-    prompt_version = "v2-labeled-evidence" if args.backend == "openai" else "v2-labeled-evidence-codex-cli"
+    track_mode = render_summary.get("track_mode")
+    prompt_version = PROMPT_VERSION_OPENAI if args.backend == "openai" else PROMPT_VERSION_CODEX_CLI
     started_at = iso_now()
     attempted_this_run = 0
     skipped_complete = 0
     stopped_reason: str | None = None
+    eligible_before = count_curate_remaining_eligible_cases(
+        cases,
+        force=args.force,
+        blueprint_by_artifact=blueprint_by_artifact,
+        blueprint_by_tech=blueprint_by_tech,
+    )
+    openai_client = None
+    if args.backend == "openai" and not args.dry_run:
+        openai_client = build_openai_client(api_key=api_key or "", api_base=api_base, timeout_sec=args.timeout_sec)
+
+    progress(
+        f"curate: starting run={args.run_id} backend={args.backend} model={args.model} "
+        f"eligible={eligible_before}/{len(cases)} max_cases={args.max_cases or 'all'} "
+        f"background={bool(args.background)} dry_run={args.dry_run} force={args.force}"
+    )
 
     curate_state = persist_curate_checkpoint(
         run_dir,
@@ -1892,9 +2418,11 @@ def cmd_curate(args: argparse.Namespace) -> int:
     )
 
     try:
-        for case in cases:
+        for case_index, case in enumerate(cases, start=1):
+            case_id = case["case_id"]
             if case["curation"]["status"] == "complete" and not args.force:
                 skipped_complete += 1
+                progress(f"curate: case {case_index}/{len(cases)} {case_id} already complete; skipping", verbose=True)
                 curate_state = persist_curate_checkpoint(
                     run_dir,
                     run_doc,
@@ -1926,6 +2454,7 @@ def cmd_curate(args: argparse.Namespace) -> int:
                     error="Skipped curation due to missing required artifacts: " + ", ".join(missing),
                     result=None,
                 )
+                progress(f"curate: case {case_index}/{len(cases)} {case_id} skipped missing_artifacts={','.join(missing)}")
                 curate_state = persist_curate_checkpoint(
                     run_dir,
                     run_doc,
@@ -1947,12 +2476,18 @@ def cmd_curate(args: argparse.Namespace) -> int:
 
             if args.max_cases and attempted_this_run >= args.max_cases:
                 stopped_reason = "max_cases"
+                progress(f"curate: stopping after {attempted_this_run} attempted case(s) due to --max-cases={args.max_cases}")
                 break
 
             attempted_this_run += 1
+            progress(
+                f"curate: case {case_index}/{len(cases)} {case_id} starting "
+                f"(attempt_in_run={attempted_this_run}, evidence_panels={len(evidence_items)})"
+            )
             try:
                 if args.dry_run:
-                    result = dry_run_decision(case)
+                    result = dry_run_decision(case, evidence_items)
+                    response_id = None
                 elif args.backend == "codex-cli":
                     result = call_codex_cli(
                         codex_cmd=args.codex_cmd,
@@ -1960,17 +2495,65 @@ def cmd_curate(args: argparse.Namespace) -> int:
                         case=case,
                         evidence_items=evidence_items,
                         run_dir=run_dir,
+                        track_mode=track_mode,
+                        reasoning_effort=args.codex_reasoning_effort,
                         timeout_sec=args.timeout_sec,
                     )
+                    response_id = None
                 else:
-                    result = call_openai_chat(
-                        api_key=api_key or "",
+                    existing_response_id = str(case["curation"].get("response_id") or "").strip() or None
+                    resume_background = bool(existing_response_id and case["curation"].get("status") == "running")
+                    if resume_background:
+                        progress(
+                            f"curate: case {case_id} resuming stored OpenAI response_id={existing_response_id}",
+                            verbose=True,
+                        )
+                    response = create_openai_response(
+                        client=openai_client,
                         model=args.model,
                         system_prompt=system_prompt,
-                        user_text=build_case_user_text(case, evidence_items),
+                        user_text=build_case_user_text(case, evidence_items, track_mode=track_mode),
                         evidence_items=evidence_items,
-                        timeout_sec=args.timeout_sec,
-                        api_base=api_base,
+                        background=args.background or resume_background,
+                        existing_response_id=existing_response_id if resume_background else None,
+                    )
+                    response_id = str(getattr(response, "id", "") or "").strip() or None
+                    response_status = str(getattr(response, "status", "") or "").strip() or None
+                    if response_id:
+                        case["curation"]["response_id"] = response_id
+                        case["curation"]["response_backend"] = "openai"
+                    if response_status in OPENAI_BACKGROUND_PENDING_STATUSES:
+                        set_case_curation_running(
+                            case,
+                            response_id=response_id or "",
+                            response_status=response_status,
+                            backend="openai",
+                        )
+                        progress(
+                            f"curate: case {case_id} background response_id={response_id or 'n/a'} status={response_status}"
+                        )
+                        curate_state = persist_curate_checkpoint(
+                            run_dir,
+                            run_doc,
+                            cases,
+                            status="running",
+                            backend=args.backend,
+                            prompt_version=prompt_version,
+                            model=args.model,
+                            force=args.force,
+                            blueprint_by_artifact=blueprint_by_artifact,
+                            blueprint_by_tech=blueprint_by_tech,
+                            started_at=started_at,
+                            max_cases=args.max_cases,
+                            attempted_this_run=attempted_this_run,
+                            skipped_complete=skipped_complete,
+                            stopped_reason=stopped_reason,
+                        )
+                    result, response_id = finalize_openai_response(
+                        response=response,
+                        client=openai_client,
+                        poll_interval_sec=args.poll_interval_sec,
+                        progress_label=f"curate: case {case_id}",
                     )
 
                 set_case_curation_state(
@@ -1978,11 +2561,24 @@ def cmd_curate(args: argparse.Namespace) -> int:
                     "complete",
                     error=None,
                     result=build_case_curation_result(
-                        case, result, args.model, evidence_items, backend=args.backend, prompt_version=prompt_version
+                        case,
+                        result,
+                        args.model,
+                        evidence_items,
+                        backend=args.backend,
+                        prompt_version=prompt_version,
+                        response_id=response_id,
                     ),
+                )
+                if response_id:
+                    case["curation"]["response_id"] = response_id
+                    case["curation"]["response_backend"] = args.backend
+                progress(
+                    f"curate: case {case_index}/{len(cases)} {case_id} complete decision={result.get('decision', 'n/a')}"
                 )
             except Exception as exc:  # noqa: BLE001
                 set_case_curation_state(case, "failed", error=str(exc), result=None)
+                progress(f"curate: case {case_index}/{len(cases)} {case_id} failed error={short_text(str(exc), limit=160)}")
 
             curate_state = persist_curate_checkpoint(
                 run_dir,
@@ -2002,6 +2598,7 @@ def cmd_curate(args: argparse.Namespace) -> int:
                 stopped_reason=stopped_reason,
             )
     except KeyboardInterrupt:
+        progress("curate: interrupted by user; saving partial checkpoint")
         curate_state = persist_curate_checkpoint(
             run_dir,
             run_doc,
@@ -2039,6 +2636,12 @@ def cmd_curate(args: argparse.Namespace) -> int:
         skipped_complete=skipped_complete,
         stopped_reason=stopped_reason,
     )
+    summary = curate_state["summary"]
+    progress(
+        f"curate: finished run={args.run_id} status={curate_state['status']} "
+        f"complete={summary['complete']} failed={summary['failed']} skipped={summary['skipped']} "
+        f"remaining_eligible={summary['remaining_eligible']}"
+    )
     print(json.dumps(curate_state, indent=2))
     return 0
 
@@ -2073,7 +2676,8 @@ def cmd_curate_batch(args: argparse.Namespace) -> int:
     render_summary = run_doc.get("state", {}).get("render", {}).get("summary", {}) or {}
     blueprint_by_artifact = render_summary.get("artifact_blueprints", {}) or {}
     blueprint_by_tech = render_summary.get("manifest_blueprints", {}) or {}
-    prompt_version = "v2-labeled-evidence-batch"
+    track_mode = render_summary.get("track_mode")
+    prompt_version = PROMPT_VERSION_BATCH
     request_ts = batch_timestamp()
     request_file = paths["batch_requests_dir"] / f"{args.run_id}_requests_{request_ts}.jsonl"
     latest_file = paths["batch_requests_dir"] / "latest_requests.jsonl"
@@ -2082,9 +2686,18 @@ def cmd_curate_batch(args: argparse.Namespace) -> int:
     skipped_complete = 0
     skipped_missing = 0
 
-    for case in cases:
+    progress(
+        f"curate-batch: starting run={args.run_id} model={args.model} submit={args.submit} "
+        f"max_cases={args.max_cases or 'all'} image_mode={args.image_mode} force={args.force}"
+    )
+
+    for case_index, case in enumerate(cases, start=1):
         if case["curation"]["status"] == "complete" and not args.force:
             skipped_complete += 1
+            progress(
+                f"curate-batch: case {case_index}/{len(cases)} {case['case_id']} already complete; skipping",
+                verbose=True,
+            )
             continue
 
         required_items, optional_items, missing = collect_case_evidence(
@@ -2099,6 +2712,9 @@ def cmd_curate_batch(args: argparse.Namespace) -> int:
                 error="Skipped batch curation due to missing required artifacts: " + ", ".join(missing),
                 result=None,
             )
+            progress(
+                f"curate-batch: case {case_index}/{len(cases)} {case['case_id']} skipped missing_artifacts={','.join(missing)}"
+            )
             continue
 
         image_items = build_evidence_content_items(
@@ -2106,10 +2722,10 @@ def cmd_curate_batch(args: argparse.Namespace) -> int:
             lambda item: build_image_item_for_batch(item, run_dir, args.image_mode, args.image_url_prefix),
         )
 
-        payload = build_chat_completion_payload(
+        payload = build_batch_chat_completion_payload(
             model=args.model,
             system_prompt=system_prompt,
-            user_text=build_case_user_text(case, evidence_items),
+            user_text=build_case_user_text(case, evidence_items, track_mode=track_mode),
             content_items=image_items,
         )
         request_row = {
@@ -2120,8 +2736,11 @@ def cmd_curate_batch(args: argparse.Namespace) -> int:
         }
         append_jsonl(request_file, request_row)
         request_count += 1
+        if request_count == 1 or request_count % 25 == 0:
+            progress(f"curate-batch: prepared {request_count} request(s) so far")
 
         if args.max_cases and request_count >= args.max_cases:
+            progress(f"curate-batch: reached --max-cases={args.max_cases}; stopping request preparation")
             break
 
     if request_count == 0:
@@ -2149,6 +2768,7 @@ def cmd_curate_batch(args: argparse.Namespace) -> int:
         if not api_key:
             raise CurationError(f"Environment variable {args.api_key_env} is required with --submit")
 
+        progress(f"curate-batch: uploading request file {request_file.name} to OpenAI Files API")
         upload = openai_upload_batch_file(api_key, api_base, request_file, args.timeout_sec)
         input_file_id = str(upload.get("id", "")).strip()
         if not input_file_id:
@@ -2164,6 +2784,7 @@ def cmd_curate_batch(args: argparse.Namespace) -> int:
                 "tool": "sv-curation-cli",
             },
         }
+        progress(f"curate-batch: creating batch job from input_file_id={input_file_id}")
         batch_create = openai_json_request(api_key, api_base, "/batches", batch_payload, args.timeout_sec)
         batch_id = str(batch_create.get("id", "")).strip()
         if not batch_id:
@@ -2178,6 +2799,10 @@ def cmd_curate_batch(args: argparse.Namespace) -> int:
     run_doc["updated_at"] = iso_now()
     run_doc["state"]["curate_batch"] = batch_state
     save_run(run_dir, run_doc)
+    progress(
+        f"curate-batch: finished status={batch_state['status']} requests={request_count} "
+        f"skipped_complete={skipped_complete} skipped_missing={skipped_missing}"
+    )
     print(json.dumps(batch_state, indent=2))
     return 0
 
@@ -2198,6 +2823,11 @@ def cmd_ingest_batch_results(args: argparse.Namespace) -> int:
     results_path: Path
     batch_info: dict[str, Any] | None = None
     batch_id = args.batch_id
+
+    progress(
+        f"ingest-batch-results: starting run={args.run_id} "
+        f"source={'local file' if args.results_jsonl else 'OpenAI Batch API'} force={args.force}"
+    )
 
     if args.results_jsonl:
         results_path = Path(args.results_jsonl).resolve()
@@ -2221,11 +2851,20 @@ def cmd_ingest_batch_results(args: argparse.Namespace) -> int:
                 f"Batch {batch_id} has no output_file_id yet (status={batch_info.get('status')}). Try again after completion."
             )
         results_path = paths["batch_results_dir"] / f"{batch_id}_output.jsonl"
+        progress(
+            f"ingest-batch-results: downloading output_file_id={output_file_id} for batch_id={batch_id} "
+            f"to {results_path.name}"
+        )
         openai_download_file_content(api_key, api_base, output_file_id, results_path, args.timeout_sec)
 
         error_file_id = batch_info.get("error_file_id")
         if error_file_id:
             error_path = paths["batch_results_dir"] / f"{batch_id}_errors.jsonl"
+            progress(
+                f"ingest-batch-results: downloading error_file_id={error_file_id} "
+                f"to {error_path.name}",
+                verbose=True,
+            )
             openai_download_file_content(api_key, api_base, error_file_id, error_path, args.timeout_sec)
 
     case_by_id = {case["case_id"]: case for case in cases}
@@ -2294,17 +2933,37 @@ def cmd_ingest_batch_results(args: argparse.Namespace) -> int:
                 set_case_curation_state(case, "failed", error=str(exc), result=None)
                 failed += 1
 
+            if total_rows == 1 or total_rows % 100 == 0:
+                progress(
+                    f"ingest-batch-results: processed {total_rows} row(s) "
+                    f"(applied={applied}, failed={failed}, parse_errors={parse_errors})"
+                )
+
     save_cases(run_dir, cases)
     counts = curation_status_counts(cases)
+
+    existing_batch_state = run_doc.get("state", {}).get("curate_batch", {}) or {}
+    curate_started_at = (
+        existing_batch_state.get("submitted_at")
+        or existing_batch_state.get("prepared_at")
+        or existing_batch_state.get("started_at")
+        or iso_now()
+    )
+    curate_completed_at = iso_now()
 
     run_doc["updated_at"] = iso_now()
     run_doc["state"]["curate"] = {
         "status": "complete" if counts["failed"] == 0 else "partial",
-        "completed_at": iso_now(),
+        "started_at": curate_started_at,
+        "updated_at": curate_completed_at,
+        "completed_at": curate_completed_at,
+        "backend": "openai-batch",
+        "model": existing_batch_state.get("model") or args.model_fallback,
+        "prompt_version": batch_prompt_version,
         "summary": {"total": len(cases), **counts},
     }
     run_doc["state"]["curate_batch"] = {
-        **run_doc.get("state", {}).get("curate_batch", {}),
+        **existing_batch_state,
         "status": "ingested",
         "ingested_at": iso_now(),
         "last_results_file": str(results_path),
@@ -2321,6 +2980,10 @@ def cmd_ingest_batch_results(args: argparse.Namespace) -> int:
     }
     save_run(run_dir, run_doc)
 
+    progress(
+        f"ingest-batch-results: finished rows={total_rows} applied={applied} failed={failed} "
+        f"skipped_unknown={skipped_unknown} skipped_complete={skipped_complete} parse_errors={parse_errors}"
+    )
     print(json.dumps(run_doc["state"]["curate_batch"]["ingest_summary"], indent=2))
     if args.strict and (failed > 0 or parse_errors > 0):
         return 1
@@ -2338,6 +3001,9 @@ def export_rows(cases: list[dict[str, Any]], input_fields: list[str]) -> list[di
 
         result = case["curation"].get("result")
         row["decision"] = result.get("decision") if result else ""
+        row["ref_panel_assessment"] = result.get("ref_panel_assessment") if result else ""
+        row["mat_panel_assessment"] = result.get("mat_panel_assessment") if result else ""
+        row["pat_panel_assessment"] = result.get("pat_panel_assessment") if result else ""
         row["rationale_text"] = result.get("rationale_text") if result else ""
         row["evidence_summary"] = result.get("evidence_summary") if result else ""
         row["confidence_note"] = result.get("confidence_note") if result else ""
@@ -2345,6 +3011,12 @@ def export_rows(cases: list[dict[str, Any]], input_fields: list[str]) -> list[di
         row["model"] = result.get("model") if result else ""
         row["prompt_version"] = result.get("prompt_version") if result else ""
         row["curated_at"] = result.get("created_at") if result else ""
+        row["response_id"] = (
+            result.get("response_id")
+            if result and result.get("response_id")
+            else case["curation"].get("response_id", "")
+        )
+        row["response_backend"] = case["curation"].get("response_backend", "")
 
         row["ref_pacbio"] = case["evidence"]["artifacts"].get("ref_pacbio", "")
         row["mat_pacbio"] = case["evidence"]["artifacts"].get("mat_pacbio", "")
@@ -2372,6 +3044,93 @@ def write_tsv(path: Path, rows: list[dict[str, Any]]) -> None:
             writer.writerow(row)
 
 
+def build_evaluation_report(
+    run_doc: dict[str, Any],
+    cases: list[dict[str, Any]],
+    labels_by_case: dict[str, dict[str, Any]],
+    labels_path: Path,
+) -> dict[str, Any]:
+    case_by_id = {case["case_id"]: case for case in cases}
+    missing_case_ids_in_run: list[str] = []
+    missing_predictions: list[dict[str, Any]] = []
+    confusion: dict[str, int] = {}
+    by_sv_type: dict[str, dict[str, Any]] = {}
+    by_region_class: dict[str, dict[str, Any]] = {}
+
+    scored_cases = 0
+    correct = 0
+    incorrect = 0
+    predicted_unsure = 0
+
+    for case_id, label in labels_by_case.items():
+        case = case_by_id.get(case_id)
+        if case is None:
+            missing_case_ids_in_run.append(case_id)
+            continue
+
+        result = case["curation"].get("result")
+        predicted = str((result or {}).get("decision", "")).strip()
+        if case["curation"].get("status") != "complete" or predicted not in DECISIONS:
+            missing_predictions.append(
+                {
+                    "case_id": case_id,
+                    "curation_status": case["curation"].get("status"),
+                    "curation_error": case["curation"].get("error"),
+                }
+            )
+            continue
+
+        expected = label["expected_decision"]
+        scored_cases += 1
+        if predicted == expected:
+            correct += 1
+        else:
+            incorrect += 1
+        if predicted == "unsure":
+            predicted_unsure += 1
+
+        confusion_key = f"{expected}->{predicted}"
+        confusion[confusion_key] = confusion.get(confusion_key, 0) + 1
+
+        sv_type = str(case["input"].get("SVTYPE", "")).strip() or "unknown"
+        update_eval_bucket(by_sv_type.setdefault(sv_type, init_eval_bucket()), expected, predicted)
+
+        region_class = "tandem_repeat_or_difficult" if case_is_tandem_repeat_or_difficult(case) else "other"
+        update_eval_bucket(by_region_class.setdefault(region_class, init_eval_bucket()), expected, predicted)
+
+    if scored_cases == 0:
+        raise CurationError("No labeled completed cases were available to score")
+
+    curate_state = run_doc.get("state", {}).get("curate", {}) or {}
+    agreement_rate = correct / scored_cases
+    return {
+        "status": "complete",
+        "completed_at": iso_now(),
+        "labels_path": str(labels_path),
+        "backend": curate_state.get("backend"),
+        "model": curate_state.get("model"),
+        "prompt_version": curate_state.get("prompt_version"),
+        "summary": {
+            "labeled_cases": len(labels_by_case),
+            "scored_cases": scored_cases,
+            "correct": correct,
+            "incorrect": incorrect,
+            "agreement_rate": agreement_rate,
+            "predicted_unsure": predicted_unsure,
+            "unsure_rate": predicted_unsure / scored_cases,
+            "missing_case_ids_in_run": len(missing_case_ids_in_run),
+            "missing_predictions": len(missing_predictions),
+        },
+        "by_sv_type": finalize_eval_buckets(by_sv_type),
+        "by_region_class": finalize_eval_buckets(by_region_class),
+        "confusion": dict(sorted(confusion.items())),
+        "details": {
+            "missing_case_ids_in_run": missing_case_ids_in_run,
+            "missing_predictions": missing_predictions,
+        },
+    }
+
+
 def cmd_export(args: argparse.Namespace) -> int:
     runs_dir = Path(args.runs_dir).resolve()
     run_dir = run_dir_path(runs_dir, args.run_id)
@@ -2380,6 +3139,7 @@ def cmd_export(args: argparse.Namespace) -> int:
 
     outdir = Path(args.outdir).resolve()
     ensure_dir(outdir)
+    progress(f"export: building outputs for run={args.run_id} outdir={outdir}")
 
     input_fields = run_doc.get("inputs", {}).get("fields", REQUIRED_COLUMNS)
     rows = export_rows(cases, input_fields)
@@ -2405,7 +3165,159 @@ def cmd_export(args: argparse.Namespace) -> int:
     }
     save_run(run_dir, run_doc)
 
+    progress(f"export: wrote {len(written)} file(s) covering {len(rows)} row(s)")
     print(json.dumps({"ok": True, "files": written, "row_count": len(rows)}, indent=2))
+    return 0
+
+
+def load_expected_labels(path: Path) -> dict[str, dict[str, Any]]:
+    suffix = path.suffix.lower()
+    if suffix == ".jsonl":
+        rows = read_jsonl(path)
+    elif suffix == ".json":
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(payload, list):
+            rows = payload
+        elif isinstance(payload, dict) and isinstance(payload.get("labels"), list):
+            rows = payload["labels"]
+        else:
+            raise CurationError(f"Unsupported JSON labels payload in {path}; expected a list or {{\"labels\": [...]}}")
+    elif suffix in {".tsv", ".csv"}:
+        delimiter = "\t" if suffix == ".tsv" else ","
+        with path.open("r", encoding="utf-8", newline="") as handle:
+            reader = csv.DictReader(handle, delimiter=delimiter)
+            if reader.fieldnames is None:
+                raise CurationError(f"Labels file is missing a header row: {path}")
+            rows = [{k: (v if v is not None else "") for k, v in row.items()} for row in reader]
+    else:
+        raise CurationError(f"Unsupported labels file type: {path}. Use .jsonl, .json, .tsv, or .csv")
+
+    labels_by_case: dict[str, dict[str, Any]] = {}
+    for index, row in enumerate(rows, start=1):
+        if not isinstance(row, dict):
+            raise CurationError(f"Labels row {index} in {path} is not an object")
+        case_id = str(row.get("case_id", "")).strip()
+        if not case_id:
+            raise CurationError(f"Labels row {index} in {path} is missing case_id")
+
+        decision_key = next(
+            (
+                key
+                for key in ["expected_decision", "expected_label", "label", "decision"]
+                if str(row.get(key, "")).strip()
+            ),
+            None,
+        )
+        if decision_key is None:
+            raise CurationError(
+                f"Labels row {index} in {path} is missing expected_decision (or expected_label/label/decision)"
+            )
+        expected_decision = str(row.get(decision_key, "")).strip()
+        if expected_decision not in DECISIONS:
+            raise CurationError(f"Labels row {index} in {path} has invalid decision: {expected_decision}")
+        if case_id in labels_by_case:
+            raise CurationError(f"Duplicate case_id in labels file {path}: {case_id}")
+
+        labels_by_case[case_id] = {
+            "case_id": case_id,
+            "expected_decision": expected_decision,
+            "notes": str(row.get("notes", "")).strip(),
+        }
+
+    if not labels_by_case:
+        raise CurationError(f"Labels file is empty: {path}")
+    return labels_by_case
+
+
+def case_is_tandem_repeat_or_difficult(case: dict[str, Any]) -> bool:
+    parsed_info = parse_info_field(case["input"].get("INFO", ""))
+    tr_anno = str(case["input"].get("TR_anno", "")).strip().lower()
+    if tr_anno and tr_anno != "nontr":
+        return True
+    if "TRF" in parsed_info:
+        return True
+    lcr = normalize_float(parsed_info.get("LCR"))
+    if lcr is not None and lcr >= 0.9:
+        return True
+    remap = str(parsed_info.get("REMAP", "")).strip().lower()
+    return bool(remap and remap not in {"none", "na"})
+
+
+def init_eval_bucket() -> dict[str, Any]:
+    return {
+        "total": 0,
+        "correct": 0,
+        "incorrect": 0,
+        "predicted_unsure": 0,
+    }
+
+
+def update_eval_bucket(bucket: dict[str, Any], expected: str, predicted: str) -> None:
+    bucket["total"] += 1
+    if predicted == expected:
+        bucket["correct"] += 1
+    else:
+        bucket["incorrect"] += 1
+    if predicted == "unsure":
+        bucket["predicted_unsure"] += 1
+
+
+def finalize_eval_buckets(buckets: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    finalized: dict[str, dict[str, Any]] = {}
+    for key, bucket in sorted(buckets.items()):
+        total = bucket["total"]
+        finalized[key] = {
+            **bucket,
+            "agreement_rate": (bucket["correct"] / total) if total else None,
+            "unsure_rate": (bucket["predicted_unsure"] / total) if total else None,
+        }
+    return finalized
+
+
+def cmd_evaluate(args: argparse.Namespace) -> int:
+    if args.min_agreement is not None and not 0 <= args.min_agreement <= 1:
+        raise CurationError("--min-agreement must be between 0 and 1")
+
+    runs_dir = Path(args.runs_dir).resolve()
+    run_dir = run_dir_path(runs_dir, args.run_id)
+    run_doc = load_run(run_dir)
+    cases = load_cases(run_dir)
+    labels_path = Path(args.labels).resolve()
+    if not labels_path.exists():
+        raise CurationError(f"Labels file not found: {labels_path}")
+
+    progress(f"evaluate: scoring run={args.run_id} against labels={labels_path}")
+
+    labels_by_case = load_expected_labels(labels_path)
+    report = build_evaluation_report(run_doc, cases, labels_by_case, labels_path)
+
+    run_doc["updated_at"] = iso_now()
+    run_doc.setdefault("state", {})["evaluate"] = report
+    save_run(run_dir, run_doc)
+
+    if args.out:
+        out_path = Path(args.out).resolve()
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        write_json(out_path, report)
+        progress(f"evaluate: wrote report JSON to {out_path}", verbose=True)
+
+    agreement_rate = report["summary"]["agreement_rate"]
+    agreement_text = "n/a" if agreement_rate is None else f"{agreement_rate:.3f}"
+    progress(
+        f"evaluate: agreement={agreement_text} "
+        f"correct={report['summary']['correct']} incorrect={report['summary']['incorrect']}"
+    )
+    print(json.dumps(report, indent=2))
+
+    summary = report["summary"]
+    if args.strict and (
+        summary["incorrect"] > 0
+        or summary["missing_case_ids_in_run"] > 0
+        or summary["missing_predictions"] > 0
+    ):
+        return 1
+    if args.min_agreement is not None and float(summary["agreement_rate"]) < args.min_agreement:
+        return 1
     return 0
 
 
@@ -2420,6 +3332,7 @@ def build_audit(cases: list[dict[str, Any]]) -> dict[str, Any]:
         "curation_skipped": 0,
         "missing_required_artifacts": 0,
         "element_missing_cases": 0,
+        "cases_with_unavailable_haplotype_panels": 0,
     }
 
     details = []
@@ -2441,23 +3354,22 @@ def build_audit(cases: list[dict[str, Any]]) -> dict[str, Any]:
         elif curation_status == CURATION_STATUS_SKIPPED:
             summary["curation_skipped"] += 1
 
-        missing = []
-        for key in ["ref_pacbio", "mat_pacbio", "pat_pacbio"]:
-            path = case["evidence"]["artifacts"].get(key)
-            if not path or not Path(path).exists():
-                missing.append(key)
+        missing = missing_required_artifacts_for_case(case)
 
         if missing:
             summary["missing_required_artifacts"] += 1
 
         if case["evidence"]["evidence_flags"].get("element_missing"):
             summary["element_missing_cases"] += 1
+        if build_unavailable_haplotype_panels(case):
+            summary["cases_with_unavailable_haplotype_panels"] += 1
 
         if missing or curation_status in {"failed", CURATION_STATUS_SKIPPED}:
             details.append(
                 {
                     "case_id": case["case_id"],
                     "missing_required": missing,
+                    "unavailable_haplotype_panels": build_unavailable_haplotype_panels(case),
                     "render_errors": case["evidence"]["render"].get("errors", []),
                     "curation_status": curation_status,
                     "curation_error": case["curation"].get("error"),
@@ -2467,13 +3379,913 @@ def build_audit(cases: list[dict[str, Any]]) -> dict[str, Any]:
     return {"summary": summary, "details": details}
 
 
+def build_run_report(
+    run_doc: dict[str, Any],
+    cases: list[dict[str, Any]],
+    *,
+    max_problem_cases: int = 10,
+) -> dict[str, Any]:
+    audit = build_audit(cases)
+    render_state = run_doc.get("state", {}).get("render", {}) or {}
+    curate_state = run_doc.get("state", {}).get("curate", {}) or {}
+    batch_state = run_doc.get("state", {}).get("curate_batch", {}) or {}
+    evaluate_state = run_doc.get("state", {}).get("evaluate", {}) or {}
+    dashboard_state = run_doc.get("state", {}).get("dashboard", {}) or {}
+    export_state = run_doc.get("state", {}).get("export", {}) or {}
+
+    curation_summary = audit["summary"]
+    problem_cases = audit["details"]
+    curation_pending = (
+        len(cases)
+        - curation_summary["curation_complete"]
+        - curation_summary["curation_failed"]
+        - curation_summary["curation_skipped"]
+    )
+
+    return {
+        "run_id": run_doc.get("run_id"),
+        "updated_at": run_doc.get("updated_at"),
+        "summary": {
+            "total_cases": len(cases),
+            "render_complete": curation_summary["render_complete"],
+            "render_partial": curation_summary["render_partial"],
+            "render_failed": curation_summary["render_failed"],
+            "curation_complete": curation_summary["curation_complete"],
+            "curation_failed": curation_summary["curation_failed"],
+            "curation_skipped": curation_summary["curation_skipped"],
+            "curation_pending": curation_pending,
+            "missing_required_artifacts": curation_summary["missing_required_artifacts"],
+            "element_missing_cases": curation_summary["element_missing_cases"],
+            "cases_with_unavailable_haplotype_panels": curation_summary["cases_with_unavailable_haplotype_panels"],
+        },
+        "render": {
+            "status": render_state.get("status"),
+            "track_mode": (render_state.get("summary") or {}).get("track_mode"),
+            "session_manifest": (render_state.get("summary") or {}).get("session_manifest"),
+            "tasks": (render_state.get("summary") or {}).get("tasks"),
+        },
+        "curate": {
+            "status": curate_state.get("status"),
+            "backend": curate_state.get("backend"),
+            "model": curate_state.get("model"),
+            "prompt_version": curate_state.get("prompt_version"),
+            "summary": curate_state.get("summary"),
+        },
+        "batch": {
+            "status": batch_state.get("status"),
+            "model": batch_state.get("model"),
+            "prompt_version": batch_state.get("prompt_version"),
+            "request_count": batch_state.get("request_count"),
+            "batch_id": batch_state.get("batch_id") or batch_state.get("last_batch_id"),
+            "ingest_summary": batch_state.get("ingest_summary"),
+        },
+        "evaluate": {
+            "status": evaluate_state.get("status"),
+            "prompt_version": evaluate_state.get("prompt_version"),
+            "labels_path": evaluate_state.get("labels_path"),
+            "summary": evaluate_state.get("summary"),
+        },
+        "dashboard": {
+            "status": dashboard_state.get("status"),
+            "file": dashboard_state.get("file"),
+            "labels_path": dashboard_state.get("labels_path"),
+        },
+        "export": {
+            "status": export_state.get("status"),
+            "files": export_state.get("files"),
+        },
+        "problem_case_count": len(problem_cases),
+        "problem_cases": problem_cases[: max(0, max_problem_cases)],
+    }
+
+
+def build_dashboard_rows(
+    run_doc: dict[str, Any],
+    cases: list[dict[str, Any]],
+    labels_by_case: dict[str, dict[str, Any]],
+) -> list[dict[str, Any]]:
+    input_fields = run_doc.get("inputs", {}).get("fields", REQUIRED_COLUMNS)
+    rows = export_rows(cases, input_fields)
+    case_by_id = {case["case_id"]: case for case in cases}
+    dashboard_rows: list[dict[str, Any]] = []
+
+    for row in rows:
+        case = case_by_id[row["case_id"]]
+        label = labels_by_case.get(row["case_id"])
+        predicted = str(row.get("decision", "")).strip()
+        expected = str((label or {}).get("expected_decision", "")).strip()
+        if label:
+            if row.get("curation_status") != "complete" or predicted not in DECISIONS:
+                evaluation_status = "missing_prediction"
+            elif predicted == expected:
+                evaluation_status = "correct"
+            else:
+                evaluation_status = "incorrect"
+        else:
+            evaluation_status = "unlabeled"
+
+        dashboard_rows.append(
+            {
+                **row,
+                "row_index": case["row_index"],
+                "expected_decision": expected,
+                "label_notes": str((label or {}).get("notes", "")).strip(),
+                "evaluation_status": evaluation_status,
+                "region_class": "tandem_repeat_or_difficult" if case_is_tandem_repeat_or_difficult(case) else "other",
+                "metadata": {
+                    "input": case["input"],
+                    "loci": case["loci"],
+                    "artifacts": case["evidence"]["artifacts"],
+                    "unavailable_haplotype_panels": build_unavailable_haplotype_panels(case),
+                    "render_errors": case["evidence"]["render"].get("errors", []),
+                },
+            }
+        )
+    return dashboard_rows
+
+
+def _json_for_html_script(payload: dict[str, Any]) -> str:
+    return json.dumps(payload, ensure_ascii=False).replace("</", "<\\/")
+
+
+def build_dashboard_html(payload: dict[str, Any]) -> str:
+    return """<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>SV Curation Dashboard</title>
+  <style>
+    :root {
+      --bg: #f5f0e6;
+      --bg-accent: #e6dcc7;
+      --card: rgba(255, 251, 244, 0.88);
+      --card-strong: #fffaf1;
+      --ink: #1f2a1f;
+      --muted: #5d6a5d;
+      --line: rgba(31, 42, 31, 0.12);
+      --olive: #5d6b3f;
+      --olive-deep: #334222;
+      --amber: #b7741f;
+      --crimson: #9e4d44;
+      --sea: #37686a;
+      --chip: #eef1e3;
+      --shadow: 0 20px 50px rgba(40, 35, 25, 0.12);
+    }
+
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      color: var(--ink);
+      background:
+        radial-gradient(circle at top left, rgba(93, 107, 63, 0.18), transparent 34%),
+        radial-gradient(circle at top right, rgba(55, 104, 106, 0.12), transparent 30%),
+        linear-gradient(180deg, #fbf7ef 0%, var(--bg) 100%);
+      font-family: "Avenir Next", "Segoe UI", sans-serif;
+    }
+
+    .shell {
+      max-width: 1680px;
+      margin: 0 auto;
+      padding: 28px 22px 40px;
+    }
+
+    .hero, .panel, .table-shell, .detail-shell {
+      background: var(--card);
+      border: 1px solid var(--line);
+      border-radius: 22px;
+      box-shadow: var(--shadow);
+      backdrop-filter: blur(8px);
+    }
+
+    .hero {
+      padding: 24px 26px;
+      display: grid;
+      gap: 14px;
+      margin-bottom: 18px;
+      overflow: hidden;
+      position: relative;
+    }
+
+    .hero::after {
+      content: "";
+      position: absolute;
+      inset: auto -60px -80px auto;
+      width: 240px;
+      height: 240px;
+      border-radius: 50%;
+      background: radial-gradient(circle, rgba(183, 116, 31, 0.18), transparent 70%);
+      pointer-events: none;
+    }
+
+    .eyebrow {
+      font-size: 12px;
+      letter-spacing: 0.18em;
+      text-transform: uppercase;
+      color: var(--olive);
+      font-weight: 700;
+    }
+
+    h1, h2, h3 {
+      margin: 0;
+      font-family: "Iowan Old Style", "Palatino Linotype", "Book Antiqua", serif;
+      font-weight: 700;
+      line-height: 1.05;
+    }
+
+    h1 { font-size: clamp(30px, 4vw, 52px); }
+    h2 { font-size: 22px; }
+    h3 { font-size: 16px; }
+
+    .hero-meta, .summary-grid, .filters-grid, .detail-grid {
+      display: grid;
+      gap: 12px;
+    }
+
+    .hero-meta {
+      grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+    }
+
+    .meta-block {
+      padding: 12px 14px;
+      border-radius: 16px;
+      background: rgba(255, 255, 255, 0.62);
+      border: 1px solid rgba(31, 42, 31, 0.08);
+    }
+
+    .meta-label, .small-label {
+      font-size: 11px;
+      text-transform: uppercase;
+      letter-spacing: 0.12em;
+      color: var(--muted);
+      margin-bottom: 6px;
+      font-weight: 700;
+    }
+
+    .meta-value {
+      font-size: 15px;
+      line-height: 1.35;
+      word-break: break-word;
+    }
+
+    .summary-grid {
+      grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+      margin-bottom: 18px;
+    }
+
+    .summary-card {
+      padding: 16px 18px;
+      border-radius: 18px;
+      background: var(--card-strong);
+      border: 1px solid var(--line);
+      min-height: 114px;
+    }
+
+    .summary-number {
+      font-size: 34px;
+      font-weight: 800;
+      margin-top: 6px;
+    }
+
+    .summary-help {
+      margin-top: 6px;
+      color: var(--muted);
+      font-size: 13px;
+      line-height: 1.35;
+    }
+
+    .layout {
+      display: grid;
+      grid-template-columns: 320px minmax(0, 1fr) 420px;
+      gap: 18px;
+      align-items: start;
+    }
+
+    .panel, .detail-shell, .table-shell {
+      padding: 18px;
+    }
+
+    .filters-grid {
+      grid-template-columns: 1fr;
+    }
+
+    .field {
+      display: grid;
+      gap: 6px;
+    }
+
+    label {
+      font-size: 12px;
+      text-transform: uppercase;
+      letter-spacing: 0.12em;
+      color: var(--muted);
+      font-weight: 700;
+    }
+
+    input[type="search"], select {
+      width: 100%;
+      border: 1px solid var(--line);
+      background: rgba(255, 255, 255, 0.94);
+      color: var(--ink);
+      border-radius: 12px;
+      padding: 11px 12px;
+      font-size: 14px;
+      outline: none;
+    }
+
+    input[type="search"]:focus, select:focus {
+      border-color: rgba(55, 104, 106, 0.45);
+      box-shadow: 0 0 0 3px rgba(55, 104, 106, 0.14);
+    }
+
+    .table-shell {
+      min-height: 720px;
+      display: grid;
+      gap: 14px;
+    }
+
+    .toolbar {
+      display: flex;
+      justify-content: space-between;
+      gap: 12px;
+      align-items: end;
+      flex-wrap: wrap;
+    }
+
+    .toolbar-note {
+      font-size: 14px;
+      color: var(--muted);
+    }
+
+    .table-wrap {
+      overflow: auto;
+      border: 1px solid var(--line);
+      border-radius: 16px;
+      background: rgba(255, 255, 255, 0.74);
+    }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      min-width: 1080px;
+    }
+
+    th, td {
+      padding: 12px 14px;
+      border-bottom: 1px solid rgba(31, 42, 31, 0.08);
+      vertical-align: top;
+      text-align: left;
+      font-size: 13px;
+      line-height: 1.35;
+    }
+
+    th {
+      position: sticky;
+      top: 0;
+      background: #f1ecdf;
+      z-index: 1;
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+      font-size: 11px;
+      color: var(--muted);
+    }
+
+    tbody tr {
+      cursor: pointer;
+      transition: background 120ms ease, transform 120ms ease;
+    }
+
+    tbody tr:hover {
+      background: rgba(93, 107, 63, 0.08);
+    }
+
+    tbody tr.selected {
+      background: rgba(55, 104, 106, 0.12);
+      box-shadow: inset 4px 0 0 var(--sea);
+    }
+
+    .badge-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      min-height: 26px;
+      border-radius: 999px;
+      padding: 4px 10px;
+      font-size: 12px;
+      font-weight: 700;
+      letter-spacing: 0.01em;
+      background: var(--chip);
+      color: var(--olive-deep);
+      border: 1px solid rgba(31, 42, 31, 0.08);
+      white-space: nowrap;
+    }
+
+    .decision-benchmark_correct { background: rgba(93, 107, 63, 0.18); color: var(--olive-deep); }
+    .decision-comparison_correct { background: rgba(55, 104, 106, 0.16); color: #1e4b4d; }
+    .decision-unsure { background: rgba(183, 116, 31, 0.18); color: #7a4d12; }
+    .eval-correct { background: rgba(93, 107, 63, 0.18); color: var(--olive-deep); }
+    .eval-incorrect { background: rgba(158, 77, 68, 0.16); color: #743128; }
+    .eval-missing_prediction { background: rgba(183, 116, 31, 0.18); color: #7a4d12; }
+    .eval-unlabeled { background: rgba(93, 106, 93, 0.12); color: var(--muted); }
+
+    .mono, pre {
+      font-family: "SFMono-Regular", "Menlo", "Consolas", monospace;
+    }
+
+    .detail-shell {
+      position: sticky;
+      top: 18px;
+      display: grid;
+      gap: 16px;
+      max-height: calc(100vh - 36px);
+      overflow: auto;
+    }
+
+    .detail-grid {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+
+    .detail-card {
+      padding: 14px;
+      border-radius: 16px;
+      border: 1px solid var(--line);
+      background: rgba(255, 255, 255, 0.74);
+    }
+
+    .detail-card.full {
+      grid-column: 1 / -1;
+    }
+
+    pre {
+      margin: 0;
+      white-space: pre-wrap;
+      word-break: break-word;
+      font-size: 12px;
+      line-height: 1.5;
+      color: #223022;
+    }
+
+    .empty-state {
+      padding: 18px;
+      border-radius: 16px;
+      background: rgba(255, 255, 255, 0.78);
+      color: var(--muted);
+      border: 1px dashed rgba(31, 42, 31, 0.16);
+      line-height: 1.45;
+    }
+
+    .muted {
+      color: var(--muted);
+    }
+
+    @media (max-width: 1320px) {
+      .layout {
+        grid-template-columns: 280px minmax(0, 1fr);
+      }
+
+      .detail-shell {
+        grid-column: 1 / -1;
+        position: static;
+        max-height: none;
+      }
+    }
+
+    @media (max-width: 920px) {
+      .shell { padding: 18px 14px 30px; }
+      .layout { grid-template-columns: 1fr; }
+      .table-wrap { max-height: none; }
+      table { min-width: 900px; }
+    }
+  </style>
+</head>
+<body>
+  <div class="shell">
+    <section class="hero">
+      <div class="eyebrow">SV Curation Dashboard</div>
+      <h1 id="title">Run</h1>
+      <div class="hero-meta" id="heroMeta"></div>
+    </section>
+
+    <section class="summary-grid" id="summaryGrid"></section>
+
+    <section class="layout">
+      <aside class="panel">
+        <div class="eyebrow">Filters</div>
+        <h2 style="margin: 8px 0 14px;">Slice By Classification And Metadata</h2>
+        <div class="filters-grid">
+          <div class="field">
+            <label for="search">Search</label>
+            <input id="search" type="search" placeholder="case id, rationale, notes, SV type">
+          </div>
+          <div class="field">
+            <label for="predictedFilter">Predicted</label>
+            <select id="predictedFilter"></select>
+          </div>
+          <div class="field">
+            <label for="expectedFilter">Expected</label>
+            <select id="expectedFilter"></select>
+          </div>
+          <div class="field">
+            <label for="evaluationFilter">Evaluation</label>
+            <select id="evaluationFilter"></select>
+          </div>
+          <div class="field">
+            <label for="statusFilter">Curation Status</label>
+            <select id="statusFilter"></select>
+          </div>
+          <div class="field">
+            <label for="svtypeFilter">SV Type</label>
+            <select id="svtypeFilter"></select>
+          </div>
+          <div class="field">
+            <label for="directionFilter">unique_to</label>
+            <select id="directionFilter"></select>
+          </div>
+          <div class="field">
+            <label for="regionFilter">Region Class</label>
+            <select id="regionFilter"></select>
+          </div>
+          <div class="field">
+            <label for="backendFilter">Backend</label>
+            <select id="backendFilter"></select>
+          </div>
+          <div class="field">
+            <label for="modelFilter">Model</label>
+            <select id="modelFilter"></select>
+          </div>
+          <div class="field">
+            <label for="promptFilter">Prompt Version</label>
+            <select id="promptFilter"></select>
+          </div>
+        </div>
+      </aside>
+
+      <main class="table-shell">
+        <div class="toolbar">
+          <div>
+            <div class="eyebrow">Cases</div>
+            <h2 style="margin-top: 8px;">Predictions, Expected Labels, And Rationale</h2>
+          </div>
+          <div class="toolbar-note" id="showingNote"></div>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Case</th>
+                <th>Predicted</th>
+                <th>Expected</th>
+                <th>Evaluation</th>
+                <th>SV Type</th>
+                <th>unique_to</th>
+                <th>Region</th>
+                <th>Model</th>
+                <th>Prompt</th>
+                <th>Rationale</th>
+              </tr>
+            </thead>
+            <tbody id="tableBody"></tbody>
+          </table>
+        </div>
+      </main>
+
+      <aside class="detail-shell">
+        <div>
+          <div class="eyebrow">Detail</div>
+          <h2 style="margin-top: 8px;">Selected Case</h2>
+        </div>
+        <div id="detailEmpty" class="empty-state">Choose a case row to inspect the panel assessments, rationale, metadata, expected label, and evidence summary.</div>
+        <div id="detailBody" style="display:none;">
+          <div class="detail-grid">
+            <div class="detail-card">
+              <div class="small-label">Case</div>
+              <div class="meta-value" id="detailCase"></div>
+            </div>
+            <div class="detail-card">
+              <div class="small-label">Classification</div>
+              <div class="badge-row" id="detailBadges"></div>
+            </div>
+            <div class="detail-card">
+              <div class="small-label">Metadata</div>
+              <pre id="detailMetaSummary"></pre>
+            </div>
+            <div class="detail-card">
+              <div class="small-label">Loci</div>
+              <pre id="detailLoci"></pre>
+            </div>
+            <div class="detail-card full">
+              <div class="small-label">Panel Assessments</div>
+              <pre id="detailPanelAssessments"></pre>
+            </div>
+            <div class="detail-card full">
+              <div class="small-label">Rationale Text</div>
+              <pre id="detailRationale"></pre>
+            </div>
+            <div class="detail-card full">
+              <div class="small-label">Evidence Summary</div>
+              <pre id="detailEvidenceSummary"></pre>
+            </div>
+            <div class="detail-card full">
+              <div class="small-label">Label Notes</div>
+              <pre id="detailNotes"></pre>
+            </div>
+            <div class="detail-card full">
+              <div class="small-label">Raw Metadata</div>
+              <pre id="detailMetadataJson"></pre>
+            </div>
+          </div>
+        </div>
+      </aside>
+    </section>
+  </div>
+
+  <script>
+    const dashboardData = __DATA__;
+
+    const state = {
+      search: "",
+      predicted: "",
+      expected: "",
+      evaluation: "",
+      curationStatus: "",
+      svtype: "",
+      uniqueTo: "",
+      region: "",
+      backend: "",
+      model: "",
+      prompt: "",
+      selectedCaseId: null,
+    };
+
+    const controls = {
+      search: document.getElementById("search"),
+      predicted: document.getElementById("predictedFilter"),
+      expected: document.getElementById("expectedFilter"),
+      evaluation: document.getElementById("evaluationFilter"),
+      curationStatus: document.getElementById("statusFilter"),
+      svtype: document.getElementById("svtypeFilter"),
+      uniqueTo: document.getElementById("directionFilter"),
+      region: document.getElementById("regionFilter"),
+      backend: document.getElementById("backendFilter"),
+      model: document.getElementById("modelFilter"),
+      prompt: document.getElementById("promptFilter"),
+    };
+
+    function uniqueValues(field) {
+      return [...new Set(dashboardData.rows.map((row) => String(row[field] || "").trim()).filter(Boolean))].sort();
+    }
+
+    function populateSelect(select, values) {
+      select.innerHTML = "";
+      const allOption = document.createElement("option");
+      allOption.value = "";
+      allOption.textContent = "All";
+      select.appendChild(allOption);
+      values.forEach((value) => {
+        const option = document.createElement("option");
+        option.value = value;
+        option.textContent = value;
+        select.appendChild(option);
+      });
+    }
+
+    function truncate(text, length = 100) {
+      const value = String(text || "").trim();
+      if (value.length <= length) return value;
+      return value.slice(0, Math.max(0, length - 1)).trimEnd() + "…";
+    }
+
+    function badgeClass(prefix, value) {
+      return `${prefix}-${String(value || "").replace(/[^a-zA-Z0-9_]+/g, "_")}`;
+    }
+
+    function matchesRow(row) {
+      if (state.predicted && row.decision !== state.predicted) return false;
+      if (state.expected && row.expected_decision !== state.expected) return false;
+      if (state.evaluation && row.evaluation_status !== state.evaluation) return false;
+      if (state.curationStatus && row.curation_status !== state.curationStatus) return false;
+      if (state.svtype && row.SVTYPE !== state.svtype) return false;
+      if (state.uniqueTo && row.unique_to !== state.uniqueTo) return false;
+      if (state.region && row.region_class !== state.region) return false;
+      if (state.backend && row.backend !== state.backend) return false;
+      if (state.model && row.model !== state.model) return false;
+      if (state.prompt && row.prompt_version !== state.prompt) return false;
+      if (!state.search) return true;
+
+      const haystack = [
+        row.case_id,
+        row.decision,
+        row.expected_decision,
+        row.evaluation_status,
+        row.SVTYPE,
+        row.unique_to,
+        row.sv_cat,
+        row.TR_anno,
+        row.backend,
+        row.model,
+        row.prompt_version,
+        row.ref_panel_assessment,
+        row.mat_panel_assessment,
+        row.pat_panel_assessment,
+        row.rationale_text,
+        row.evidence_summary,
+        row.label_notes,
+      ].join("\\n").toLowerCase();
+      return haystack.includes(state.search.toLowerCase());
+    }
+
+    function filteredRows() {
+      return dashboardData.rows.filter(matchesRow);
+    }
+
+    function renderHero() {
+      document.getElementById("title").textContent = dashboardData.run_id;
+      const heroMeta = document.getElementById("heroMeta");
+      const metaItems = [
+        ["Generated", dashboardData.generated_at],
+        ["Labels", dashboardData.labels_path],
+        ["Backend", dashboardData.evaluate_report.backend || "n/a"],
+        ["Model", dashboardData.evaluate_report.model || "n/a"],
+        ["Prompt", dashboardData.evaluate_report.prompt_version || "n/a"],
+      ];
+      heroMeta.innerHTML = "";
+      metaItems.forEach(([label, value]) => {
+        const block = document.createElement("div");
+        block.className = "meta-block";
+        block.innerHTML = `<div class="meta-label">${label}</div><div class="meta-value">${value || "n/a"}</div>`;
+        heroMeta.appendChild(block);
+      });
+    }
+
+    function renderSummary(rows) {
+      const report = dashboardData.evaluate_report;
+      const summary = report.summary || {};
+      const filteredCorrect = rows.filter((row) => row.evaluation_status === "correct").length;
+      const filteredIncorrect = rows.filter((row) => row.evaluation_status === "incorrect").length;
+      const filteredMissing = rows.filter((row) => row.evaluation_status === "missing_prediction").length;
+      const filteredUnlabeled = rows.filter((row) => row.evaluation_status === "unlabeled").length;
+      const grid = document.getElementById("summaryGrid");
+      grid.innerHTML = "";
+
+      const cards = [
+        ["Agreement", summary.agreement_rate == null ? "n/a" : `${(summary.agreement_rate * 100).toFixed(1)}%`, `${summary.correct || 0} correct of ${summary.scored_cases || 0} scored`],
+        ["Filtered", String(rows.length), `of ${dashboardData.rows.length} total dashboard rows`],
+        ["Correct", String(filteredCorrect), "filtered cases with predicted decision matching expected label"],
+        ["Incorrect", String(filteredIncorrect), "filtered cases with labeled disagreement"],
+        ["Missing Prediction", String(filteredMissing), "filtered labeled cases that were not completed"],
+        ["Unlabeled", String(filteredUnlabeled), "filtered cases that are not in the labels file"],
+      ];
+
+      cards.forEach(([label, number, help]) => {
+        const card = document.createElement("div");
+        card.className = "summary-card";
+        card.innerHTML = `<div class="small-label">${label}</div><div class="summary-number">${number}</div><div class="summary-help">${help}</div>`;
+        grid.appendChild(card);
+      });
+    }
+
+    function renderTable(rows) {
+      const tbody = document.getElementById("tableBody");
+      tbody.innerHTML = "";
+      rows.forEach((row) => {
+        const tr = document.createElement("tr");
+        if (row.case_id === state.selectedCaseId) tr.classList.add("selected");
+        tr.innerHTML = `
+          <td class="mono">${row.case_id}</td>
+          <td><span class="badge ${badgeClass("decision", row.decision || "missing")}">${row.decision || "n/a"}</span></td>
+          <td><span class="badge ${badgeClass("decision", row.expected_decision || "missing")}">${row.expected_decision || "n/a"}</span></td>
+          <td><span class="badge ${badgeClass("eval", row.evaluation_status)}">${row.evaluation_status}</span></td>
+          <td>${row.SVTYPE || "n/a"}</td>
+          <td>${row.unique_to || "n/a"}</td>
+          <td>${row.region_class}</td>
+          <td>${row.model || "n/a"}</td>
+          <td>${row.prompt_version || "n/a"}</td>
+          <td>${truncate(row.rationale_text || row.curation_error || "", 130)}</td>
+        `;
+        tr.addEventListener("click", () => {
+          state.selectedCaseId = row.case_id;
+          render();
+        });
+        tbody.appendChild(tr);
+      });
+      document.getElementById("showingNote").textContent = `Showing ${rows.length} of ${dashboardData.rows.length} rows`;
+    }
+
+    function renderDetail(rows) {
+      const selected = rows.find((row) => row.case_id === state.selectedCaseId) || rows[0] || null;
+      const empty = document.getElementById("detailEmpty");
+      const body = document.getElementById("detailBody");
+      if (!selected) {
+        empty.style.display = "block";
+        body.style.display = "none";
+        return;
+      }
+      state.selectedCaseId = selected.case_id;
+      empty.style.display = "none";
+      body.style.display = "block";
+
+      document.getElementById("detailCase").textContent = selected.case_id;
+      const detailBadges = document.getElementById("detailBadges");
+      detailBadges.innerHTML = "";
+      [
+        [selected.decision || "n/a", badgeClass("decision", selected.decision || "missing")],
+        [selected.expected_decision || "unlabeled", badgeClass("decision", selected.expected_decision || "missing")],
+        [selected.evaluation_status, badgeClass("eval", selected.evaluation_status)],
+      ].forEach(([text, cls]) => {
+        const span = document.createElement("span");
+        span.className = `badge ${cls}`;
+        span.textContent = text;
+        detailBadges.appendChild(span);
+      });
+
+      const metaSummary = {
+        row_index: selected.row_index,
+        unique_to: selected.unique_to,
+        sv_cat: selected.sv_cat,
+        SVTYPE: selected.SVTYPE,
+        TR_anno: selected.TR_anno,
+        region_class: selected.region_class,
+        backend: selected.backend,
+        model: selected.model,
+        prompt_version: selected.prompt_version,
+        curation_status: selected.curation_status,
+        confidence_note: selected.confidence_note,
+      };
+      const panelAssessments = {
+        ref_panel_assessment: selected.ref_panel_assessment || "n/a",
+        mat_panel_assessment: selected.mat_panel_assessment || "n/a",
+        pat_panel_assessment: selected.pat_panel_assessment || "n/a",
+      };
+
+      document.getElementById("detailMetaSummary").textContent = JSON.stringify(metaSummary, null, 2);
+      document.getElementById("detailLoci").textContent = JSON.stringify(selected.metadata.loci, null, 2);
+      document.getElementById("detailPanelAssessments").textContent = JSON.stringify(panelAssessments, null, 2);
+      document.getElementById("detailRationale").textContent = selected.rationale_text || selected.curation_error || "n/a";
+      document.getElementById("detailEvidenceSummary").textContent = selected.evidence_summary || "n/a";
+      document.getElementById("detailNotes").textContent = selected.label_notes || "n/a";
+      document.getElementById("detailMetadataJson").textContent = JSON.stringify(selected.metadata, null, 2);
+    }
+
+    function render() {
+      const rows = filteredRows();
+      renderSummary(rows);
+      renderTable(rows);
+      renderDetail(rows);
+    }
+
+    function initializeControls() {
+      populateSelect(controls.predicted, uniqueValues("decision"));
+      populateSelect(controls.expected, uniqueValues("expected_decision"));
+      populateSelect(controls.evaluation, uniqueValues("evaluation_status"));
+      populateSelect(controls.curationStatus, uniqueValues("curation_status"));
+      populateSelect(controls.svtype, uniqueValues("SVTYPE"));
+      populateSelect(controls.uniqueTo, uniqueValues("unique_to"));
+      populateSelect(controls.region, uniqueValues("region_class"));
+      populateSelect(controls.backend, uniqueValues("backend"));
+      populateSelect(controls.model, uniqueValues("model"));
+      populateSelect(controls.prompt, uniqueValues("prompt_version"));
+
+      controls.search.addEventListener("input", (event) => { state.search = event.target.value; render(); });
+      controls.predicted.addEventListener("change", (event) => { state.predicted = event.target.value; render(); });
+      controls.expected.addEventListener("change", (event) => { state.expected = event.target.value; render(); });
+      controls.evaluation.addEventListener("change", (event) => { state.evaluation = event.target.value; render(); });
+      controls.curationStatus.addEventListener("change", (event) => { state.curationStatus = event.target.value; render(); });
+      controls.svtype.addEventListener("change", (event) => { state.svtype = event.target.value; render(); });
+      controls.uniqueTo.addEventListener("change", (event) => { state.uniqueTo = event.target.value; render(); });
+      controls.region.addEventListener("change", (event) => { state.region = event.target.value; render(); });
+      controls.backend.addEventListener("change", (event) => { state.backend = event.target.value; render(); });
+      controls.model.addEventListener("change", (event) => { state.model = event.target.value; render(); });
+      controls.prompt.addEventListener("change", (event) => { state.prompt = event.target.value; render(); });
+    }
+
+    renderHero();
+    initializeControls();
+    render();
+  </script>
+</body>
+</html>
+""".replace("__DATA__", _json_for_html_script(payload))
+
+
 def cmd_audit(args: argparse.Namespace) -> int:
     runs_dir = Path(args.runs_dir).resolve()
     run_dir = run_dir_path(runs_dir, args.run_id)
     _ = load_run(run_dir)
     cases = load_cases(run_dir)
 
+    progress(f"audit: scanning run={args.run_id} for missing artifacts and curation failures")
     report = build_audit(cases)
+    progress(
+        f"audit: total_cases={report['summary']['total_cases']} "
+        f"missing_required_artifacts={report['summary']['missing_required_artifacts']} "
+        f"curation_failed={report['summary']['curation_failed']}"
+    )
     print(json.dumps(report, indent=2))
 
     if args.strict:
@@ -2483,9 +4295,95 @@ def cmd_audit(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_report(args: argparse.Namespace) -> int:
+    runs_dir = Path(args.runs_dir).resolve()
+    run_dir = run_dir_path(runs_dir, args.run_id)
+    run_doc = load_run(run_dir)
+    cases = load_cases(run_dir)
+
+    progress(f"report: building compact summary for run={args.run_id}")
+    report = build_run_report(run_doc, cases, max_problem_cases=args.max_problem_cases)
+    if args.out:
+        out_path = Path(args.out).resolve()
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        write_json(out_path, report)
+        progress(f"report: wrote JSON report to {out_path}", verbose=True)
+
+    progress(
+        f"report: total_cases={report['summary']['total_cases']} "
+        f"curation_complete={report['summary']['curation_complete']} "
+        f"curation_failed={report['summary']['curation_failed']}"
+    )
+    print(json.dumps(report, indent=2))
+    return 0
+
+
+def cmd_dashboard(args: argparse.Namespace) -> int:
+    runs_dir = Path(args.runs_dir).resolve()
+    run_dir = run_dir_path(runs_dir, args.run_id)
+    run_doc = load_run(run_dir)
+    cases = load_cases(run_dir)
+    paths = run_paths(run_dir)
+
+    labels_path_text = args.labels or str(run_doc.get("state", {}).get("evaluate", {}).get("labels_path", "")).strip()
+    if not labels_path_text:
+        raise CurationError("No labels path available. Run evaluate first or pass --labels.")
+    labels_path = Path(labels_path_text).resolve()
+    if not labels_path.exists():
+        raise CurationError(f"Labels file not found: {labels_path}")
+
+    progress(f"dashboard: building HTML for run={args.run_id} labels={labels_path}")
+
+    labels_by_case = load_expected_labels(labels_path)
+    evaluate_report = build_evaluation_report(run_doc, cases, labels_by_case, labels_path)
+    dashboard_rows = build_dashboard_rows(run_doc, cases, labels_by_case)
+    report = build_run_report(run_doc, cases, max_problem_cases=args.max_problem_cases)
+
+    if args.out:
+        out_path = Path(args.out).resolve()
+    else:
+        ensure_dir(paths["dashboard_dir"])
+        out_path = paths["dashboard_dir"] / f"{args.run_id}_evaluate_dashboard.html"
+
+    payload = {
+        "run_id": args.run_id,
+        "generated_at": iso_now(),
+        "labels_path": str(labels_path),
+        "evaluate_report": evaluate_report,
+        "run_report": report,
+        "rows": dashboard_rows,
+    }
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(build_dashboard_html(payload), encoding="utf-8")
+
+    run_doc["updated_at"] = iso_now()
+    run_doc.setdefault("state", {})["dashboard"] = {
+        "status": "complete",
+        "completed_at": iso_now(),
+        "file": str(out_path),
+        "labels_path": str(labels_path),
+        "row_count": len(dashboard_rows),
+    }
+    save_run(run_dir, run_doc)
+
+    progress(f"dashboard: wrote {len(dashboard_rows)} row(s) to {out_path}")
+    print(json.dumps({"ok": True, "file": str(out_path), "row_count": len(dashboard_rows)}, indent=2))
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="curate-sv", description="CLI-first SV curation workflow")
     parser.add_argument("--runs-dir", default="./sv_curation_runs", help="Directory to store run workspaces")
+    parser.add_argument(
+        "--quiet",
+        action="store_true",
+        help="Suppress progress logs on stderr and only emit final JSON output plus errors",
+    )
+    parser.add_argument(
+        "--verbose",
+        action="store_true",
+        help="Emit extra progress detail on stderr for skipped cases, fallbacks, and file writes",
+    )
 
     subparsers = parser.add_subparsers(dest="command", required=True)
 
@@ -2543,6 +4441,23 @@ def build_parser() -> argparse.ArgumentParser:
     p_curate.add_argument("--backend", choices=["openai", "codex-cli"], default="openai")
     p_curate.add_argument("--api-key-env", default="OPENAI_API_KEY")
     p_curate.add_argument("--codex-cmd", default="codex", help="Codex CLI command used when --backend=codex-cli")
+    p_curate.add_argument(
+        "--codex-reasoning-effort",
+        choices=["minimal", "low", "medium", "high"],
+        default="high",
+        help="Override Codex CLI model_reasoning_effort to avoid incompatible global config values",
+    )
+    p_curate.add_argument(
+        "--background",
+        action="store_true",
+        help="Use OpenAI Responses background mode and poll until each case reaches a terminal state",
+    )
+    p_curate.add_argument(
+        "--poll-interval-sec",
+        type=float,
+        default=2.0,
+        help="Polling interval used with --background and when resuming stored OpenAI response ids",
+    )
     p_curate.add_argument("--timeout-sec", type=int, default=120)
     p_curate.add_argument("--max-cases", type=int, default=0)
     p_curate.add_argument("--dry-run", action="store_true", help="Skip API calls and generate deterministic placeholder decisions")
@@ -2573,6 +4488,27 @@ def build_parser() -> argparse.ArgumentParser:
     p_ingest_batch.add_argument("--strict", action="store_true")
     p_ingest_batch.set_defaults(func=cmd_ingest_batch_results)
 
+    p_evaluate = subparsers.add_parser("evaluate", help="Score curation output against adjudicated labels")
+    p_evaluate.add_argument("--run-id", required=True)
+    p_evaluate.add_argument("--labels", required=True, help="JSONL/JSON/TSV/CSV file with case_id and expected decision")
+    p_evaluate.add_argument("--out", default=None, help="Optional path to write the evaluation report as JSON")
+    p_evaluate.add_argument("--min-agreement", type=float, default=None)
+    p_evaluate.add_argument("--strict", action="store_true", help="Exit non-zero on disagreements or missing labeled predictions")
+    p_evaluate.set_defaults(func=cmd_evaluate)
+
+    p_report = subparsers.add_parser("report", help="Print a compact per-run status report")
+    p_report.add_argument("--run-id", required=True)
+    p_report.add_argument("--out", default=None, help="Optional path to write the report as JSON")
+    p_report.add_argument("--max-problem-cases", type=int, default=10)
+    p_report.set_defaults(func=cmd_report)
+
+    p_dashboard = subparsers.add_parser("dashboard", help="Generate a static HTML dashboard for evaluation results")
+    p_dashboard.add_argument("--run-id", required=True)
+    p_dashboard.add_argument("--labels", default=None, help="Optional labels file. If omitted, uses labels_path from evaluate state.")
+    p_dashboard.add_argument("--out", default=None, help="Optional output HTML path")
+    p_dashboard.add_argument("--max-problem-cases", type=int, default=10)
+    p_dashboard.set_defaults(func=cmd_dashboard)
+
     p_export = subparsers.add_parser("export", help="Export curation results to TSV/JSONL")
     p_export.add_argument("--run-id", required=True)
     p_export.add_argument("--outdir", required=True)
@@ -2590,6 +4526,7 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    configure_progress_logging(quiet=bool(getattr(args, "quiet", False)), verbose=bool(getattr(args, "verbose", False)))
 
     try:
         return int(args.func(args))

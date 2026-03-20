@@ -8,7 +8,13 @@ version = "0.1.0"
 description = "CLI-first SV curation workflow with IGV batch rendering and AI adjudication"
 readme = "README.md"
 requires-python = ">=3.10"
-dependencies = ["PyYAML>=6.0"]
+dependencies = ["PyYAML>=6.0", "openai>=1.0.0"]
 
 [project.scripts]
 curate-sv = "sv_curation_cli.cli:main_cli"
+
+[tool.setuptools]
+py-modules = []
+
+[tool.setuptools.packages.find]
+include = ["sv_curation_cli", "sv_curation_cli.*"]

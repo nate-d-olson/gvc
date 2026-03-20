@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
 import signal
@@ -7,6 +9,7 @@ import subprocess
 import tempfile
 import time
 import unittest
+from unittest import mock
 from pathlib import Path
 import sys
 from xml.etree import ElementTree as ET
@@ -15,7 +18,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from sv_curation_cli.cli import build_audit, main, read_json, read_jsonl
+from sv_curation_cli.cli import build_audit, main, read_json, read_jsonl, write_jsonl
 
 
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -113,6 +116,9 @@ if fail_once_file:
 
 result = {
     'decision': 'benchmark_correct',
+    'ref_panel_assessment': 'Mock Codex ref-panel assessment grounded in the labeled reference-space evidence.',
+    'mat_panel_assessment': 'Mock Codex maternal-panel assessment grounded in the labeled assembly-space evidence.',
+    'pat_panel_assessment': 'Mock Codex paternal-panel assessment grounded in the labeled assembly-space evidence.',
     'rationale_text': 'Mock Codex rationale grounded in the labeled evidence bundle for this test case.',
     'evidence_summary': 'Mock Codex summary based on attached ref mat and pat evidence images.',
     'confidence_note': 'medium',
@@ -142,6 +148,48 @@ def write_session_with_genome(src_path: Path, dst_path: Path, genome: str) -> No
     root = ET.parse(src_path).getroot()
     root.attrib["genome"] = genome
     ET.ElementTree(root).write(dst_path, encoding="utf-8", xml_declaration=False)
+
+
+class FakeOpenAIResponse:
+    def __init__(self, *, response_id: str, status: str, output_text: str = "", error: dict | None = None) -> None:
+        self.id = response_id
+        self.status = status
+        self.output_text = output_text
+        self.error = error
+        self.incomplete_details = None
+
+
+class FakeResponsesApi:
+    def __init__(
+        self,
+        *,
+        create_response: FakeOpenAIResponse | None = None,
+        retrieve_responses: dict[str, list[FakeOpenAIResponse]] | None = None,
+    ) -> None:
+        self.create_response = create_response
+        self.retrieve_responses = retrieve_responses or {}
+        self.create_calls: list[dict] = []
+        self.retrieve_calls: list[str] = []
+
+    def create(self, **kwargs):
+        self.create_calls.append(kwargs)
+        if self.create_response is None:
+            raise AssertionError("unexpected create() call")
+        return self.create_response
+
+    def retrieve(self, response_id: str):
+        self.retrieve_calls.append(response_id)
+        queue = self.retrieve_responses.get(response_id)
+        if not queue:
+            raise AssertionError(f"unexpected retrieve() call for {response_id}")
+        if len(queue) > 1:
+            return queue.pop(0)
+        return queue[0]
+
+
+class FakeOpenAIClient:
+    def __init__(self, responses_api: FakeResponsesApi) -> None:
+        self.responses = responses_api
 
 
 class CliTestCase(unittest.TestCase):
@@ -600,6 +648,188 @@ class CliTestCase(unittest.TestCase):
         rows = [line for line in jsonl_path.read_text(encoding="utf-8").splitlines() if line.strip()]
         self.assertEqual(len(rows), len(cases))
 
+    def test_curate_openai_backend_uses_responses_api(self) -> None:
+        run_dir = self._import_run("openai_responses", "sample_session_pacbio_only.xml")
+
+        code = main(
+            [
+                "--runs-dir",
+                str(self.runs_dir),
+                "render",
+                "--run-id",
+                "openai_responses",
+                "--profile",
+                "pacbio-core",
+                "--workers",
+                "2",
+                "--igv-cmd",
+                str(self.fake_igv),
+            ]
+        )
+        self.assertEqual(code, 0)
+
+        response_payload = json.dumps(
+            {
+                "decision": "benchmark_correct",
+                "ref_panel_assessment": "Mock Responses ref-panel assessment describing the reference-space evidence.",
+                "mat_panel_assessment": "Mock Responses maternal-panel assessment describing the assembly-space evidence.",
+                "pat_panel_assessment": "Mock Responses paternal-panel assessment describing the assembly-space evidence.",
+                "rationale_text": "Mock Responses rationale that explicitly compares ref mat and pat evidence for the case.",
+                "evidence_summary": "Mock summary naming the decisive ref and haplotype panels.",
+                "confidence_note": "medium",
+            }
+        )
+        responses_api = FakeResponsesApi(
+            create_response=FakeOpenAIResponse(
+                response_id="resp_sync_001",
+                status="completed",
+                output_text=response_payload,
+            )
+        )
+        fake_client = FakeOpenAIClient(responses_api)
+
+        prior_api_key = os.environ.get("OPENAI_API_KEY")
+        os.environ["OPENAI_API_KEY"] = "test-key"
+        try:
+            with mock.patch("sv_curation_cli.cli.build_openai_client", return_value=fake_client):
+                code = main(
+                    [
+                        "--runs-dir",
+                        str(self.runs_dir),
+                        "curate",
+                        "--run-id",
+                        "openai_responses",
+                        "--model",
+                        "gpt-4.1",
+                        "--backend",
+                        "openai",
+                        "--max-cases",
+                        "1",
+                    ]
+                )
+        finally:
+            if prior_api_key is None:
+                os.environ.pop("OPENAI_API_KEY", None)
+            else:
+                os.environ["OPENAI_API_KEY"] = prior_api_key
+        self.assertEqual(code, 0)
+
+        self.assertEqual(len(responses_api.create_calls), 1)
+        create_call = responses_api.create_calls[0]
+        self.assertEqual(create_call["model"], "gpt-4.1")
+        self.assertEqual(create_call["text"]["format"]["type"], "json_schema")
+        self.assertEqual(create_call["text"]["format"]["name"], "sv_curation_result")
+        self.assertNotIn("background", create_call)
+
+        request_messages = create_call["input"]
+        self.assertEqual(request_messages[0]["role"], "system")
+        self.assertEqual(request_messages[1]["role"], "user")
+        user_content = request_messages[1]["content"]
+        self.assertEqual(sum(1 for item in user_content if item["type"] == "input_image"), 3)
+        self.assertTrue(any(item["type"] == "input_text" and "artifact_key=ref_pacbio" in item["text"] for item in user_content))
+        self.assertTrue(any(item["type"] == "input_text" and "artifact_key=mat_pacbio" in item["text"] for item in user_content))
+        self.assertTrue(any(item["type"] == "input_text" and "artifact_key=pat_pacbio" in item["text"] for item in user_content))
+
+        cases = read_jsonl(run_dir / "state" / "cases.jsonl")
+        self.assertEqual(cases[0]["curation"]["status"], "complete")
+        self.assertEqual(cases[0]["curation"]["result"]["backend"], "openai")
+        self.assertEqual(cases[0]["curation"]["result"]["response_id"], "resp_sync_001")
+        self.assertIn("ref-panel assessment", cases[0]["curation"]["result"]["ref_panel_assessment"])
+        self.assertEqual(cases[1]["curation"]["status"], "pending")
+
+    def test_curate_openai_background_resume_uses_stored_response_id(self) -> None:
+        run_dir = self._import_run("openai_background_resume", "sample_session_pacbio_only.xml")
+
+        code = main(
+            [
+                "--runs-dir",
+                str(self.runs_dir),
+                "render",
+                "--run-id",
+                "openai_background_resume",
+                "--profile",
+                "pacbio-core",
+                "--workers",
+                "2",
+                "--igv-cmd",
+                str(self.fake_igv),
+            ]
+        )
+        self.assertEqual(code, 0)
+
+        cases = read_jsonl(run_dir / "state" / "cases.jsonl")
+        cases[0]["curation"]["status"] = "running"
+        cases[0]["curation"]["updated_at"] = "2026-03-19T00:00:00Z"
+        cases[0]["curation"]["error"] = None
+        cases[0]["curation"]["result"] = None
+        cases[0]["curation"]["response_id"] = "resp_resume_001"
+        cases[0]["curation"]["response_status"] = "queued"
+        cases[0]["curation"]["response_backend"] = "openai"
+        write_jsonl(run_dir / "state" / "cases.jsonl", cases)
+
+        response_payload = json.dumps(
+            {
+                "decision": "comparison_correct",
+                "ref_panel_assessment": "Resumed background ref-panel assessment describing the reference-space evidence.",
+                "mat_panel_assessment": "Resumed background maternal-panel assessment describing the decisive assembly evidence.",
+                "pat_panel_assessment": "Resumed background paternal-panel assessment describing the non-decisive assembly evidence.",
+                "rationale_text": "Resumed background rationale that compares ref mat and pat evidence before deciding.",
+                "evidence_summary": "Resumed response summary naming the decisive maternal panel.",
+                "confidence_note": "low",
+            }
+        )
+        responses_api = FakeResponsesApi(
+            retrieve_responses={
+                "resp_resume_001": [
+                    FakeOpenAIResponse(
+                        response_id="resp_resume_001",
+                        status="completed",
+                        output_text=response_payload,
+                    )
+                ]
+            }
+        )
+        fake_client = FakeOpenAIClient(responses_api)
+
+        prior_api_key = os.environ.get("OPENAI_API_KEY")
+        os.environ["OPENAI_API_KEY"] = "test-key"
+        try:
+            with mock.patch("sv_curation_cli.cli.build_openai_client", return_value=fake_client):
+                code = main(
+                    [
+                        "--runs-dir",
+                        str(self.runs_dir),
+                        "curate",
+                        "--run-id",
+                        "openai_background_resume",
+                        "--model",
+                        "gpt-4.1",
+                        "--backend",
+                        "openai",
+                        "--background",
+                        "--poll-interval-sec",
+                        "0",
+                        "--max-cases",
+                        "1",
+                    ]
+                )
+        finally:
+            if prior_api_key is None:
+                os.environ.pop("OPENAI_API_KEY", None)
+            else:
+                os.environ["OPENAI_API_KEY"] = prior_api_key
+        self.assertEqual(code, 0)
+
+        self.assertEqual(responses_api.create_calls, [])
+        self.assertEqual(responses_api.retrieve_calls, ["resp_resume_001"])
+
+        updated_cases = read_jsonl(run_dir / "state" / "cases.jsonl")
+        self.assertEqual(updated_cases[0]["curation"]["status"], "complete")
+        self.assertEqual(updated_cases[0]["curation"]["result"]["decision"], "comparison_correct")
+        self.assertEqual(updated_cases[0]["curation"]["result"]["response_id"], "resp_resume_001")
+        self.assertIn("maternal-panel assessment", updated_cases[0]["curation"]["result"]["mat_panel_assessment"])
+        self.assertEqual(updated_cases[1]["curation"]["status"], "pending")
+
     def test_curate_codex_cli_backend_without_api_key(self) -> None:
         run_dir = self._import_run("codex_cli", "sample_session_pacbio_only.xml")
 
@@ -651,13 +881,19 @@ class CliTestCase(unittest.TestCase):
             result = case["curation"]["result"]
             self.assertEqual(result["backend"], "codex-cli")
             self.assertEqual(result["model"], "gpt-5-codex")
-            self.assertEqual(result["prompt_version"], "v2-labeled-evidence-codex-cli")
+            self.assertEqual(result["prompt_version"], "v4-assembly-aware-haplotype-guidance-codex-cli")
+            self.assertTrue(result["ref_panel_assessment"].strip())
+            self.assertTrue(result["mat_panel_assessment"].strip())
+            self.assertTrue(result["pat_panel_assessment"].strip())
 
         logged = json.loads(log_path.read_text(encoding="utf-8"))
         self.assertEqual(len(logged["images"]), 3)
         self.assertIn("artifact_key=ref_pacbio", logged["prompt"])
         self.assertIn("artifact_key=mat_pacbio", logged["prompt"])
         self.assertIn("artifact_key=pat_pacbio", logged["prompt"])
+        self.assertIn("-c", logged["argv"])
+        cfg_index = logged["argv"].index("-c")
+        self.assertEqual(logged["argv"][cfg_index + 1], 'model_reasoning_effort="high"')
 
     def test_curate_max_cases_stops_after_one_dry_run_case(self) -> None:
         run_dir = self._import_run("curate_max_cases", "sample_session_with_element.xml")
@@ -767,7 +1003,7 @@ class CliTestCase(unittest.TestCase):
         self.assertEqual(curate_state["summary"]["remaining_eligible"], 0)
         self.assertNotIn("stopped_reason", curate_state["summary"])
 
-    def test_curate_missing_artifacts_do_not_consume_max_cases(self) -> None:
+    def test_curate_missing_haplotype_locus_is_still_eligible(self) -> None:
         missing_pat_tsv = self.tmpdir / "curate_missing_pat.tsv"
         missing_pat_tsv.write_text(
             (
@@ -797,6 +1033,16 @@ class CliTestCase(unittest.TestCase):
         )
         self.assertEqual(code, 0)
 
+        rendered_cases = read_jsonl(run_dir / "state" / "cases.jsonl")
+        self.assertEqual(rendered_cases[0]["evidence"]["render"]["status"], "complete")
+        self.assertTrue(Path(rendered_cases[0]["evidence"]["artifacts"]["ref_pacbio"]).exists())
+        self.assertTrue(Path(rendered_cases[0]["evidence"]["artifacts"]["mat_pacbio"]).exists())
+        self.assertNotIn("pat_pacbio", rendered_cases[0]["evidence"]["artifacts"])
+
+        render_audit = build_audit(rendered_cases)
+        self.assertEqual(render_audit["summary"]["missing_required_artifacts"], 0)
+        self.assertEqual(render_audit["summary"]["cases_with_unavailable_haplotype_panels"], 1)
+
         code = main(
             [
                 "--runs-dir",
@@ -814,14 +1060,16 @@ class CliTestCase(unittest.TestCase):
         self.assertEqual(code, 0)
 
         cases = read_jsonl(run_dir / "state" / "cases.jsonl")
-        self.assertEqual(cases[0]["curation"]["status"], "skipped")
-        self.assertEqual(cases[1]["curation"]["status"], "complete")
+        self.assertEqual(cases[0]["curation"]["status"], "complete")
+        self.assertEqual(cases[1]["curation"]["status"], "pending")
+        self.assertEqual(cases[0]["curation"]["result"]["unavailable_haplotype_panels"][0]["view"], "pat")
+        self.assertIn("unavailable", cases[0]["curation"]["result"]["pat_panel_assessment"].lower())
 
         curate_state = read_json(run_dir / "run.json")["state"]["curate"]
-        self.assertEqual(curate_state["status"], "complete")
+        self.assertEqual(curate_state["status"], "partial")
         self.assertEqual(curate_state["summary"]["attempted_this_run"], 1)
-        self.assertEqual(curate_state["summary"]["remaining_eligible"], 0)
-        self.assertNotIn("stopped_reason", curate_state["summary"])
+        self.assertEqual(curate_state["summary"]["remaining_eligible"], 1)
+        self.assertEqual(curate_state["summary"]["stopped_reason"], "max_cases")
 
     def test_curate_retries_failed_cases_by_default(self) -> None:
         run_dir = self._import_run("curate_retry_failed", "sample_session_pacbio_only.xml")
@@ -1070,12 +1318,18 @@ class CliTestCase(unittest.TestCase):
         self.assertEqual(content[0]["type"], "text")
         payload = json.loads(content[0]["text"])
         self.assertEqual(payload["evidence_panels"][0]["artifact_key"], "ref_pacbio")
+        self.assertEqual(payload["case_summary"]["sv_type"], "INS")
+        self.assertEqual(payload["case_summary"]["track_mode"], "full")
+        self.assertTrue(any("haplotype-resolved evidence" in item for item in payload["analysis_checklist"]))
+        self.assertIn("assembly_haplotype_panels", payload["panel_interpretation_guide"])
+        self.assertIn("ref_panel_assessment", payload["expected_output_fields"])
         self.assertEqual(content[1]["type"], "text")
         self.assertIn("artifact_key=ref_pacbio", content[1]["text"])
         self.assertIn("view=ref", content[1]["text"])
         self.assertIn("technology=PacBio HiFi", content[1]["text"])
+        self.assertIn("panel_semantics=reference_space", content[1]["text"])
         self.assertEqual(content[2]["type"], "image_url")
-        self.assertEqual(state["prompt_version"], "v2-labeled-evidence-batch")
+        self.assertEqual(state["prompt_version"], "v4-assembly-aware-haplotype-guidance-batch")
 
     def test_curate_batch_includes_manifest_blueprint_labels(self) -> None:
         manifest_path = ROOT / "docs" / "hg002_q100_sources.draft.yaml"
@@ -1239,7 +1493,7 @@ class CliTestCase(unittest.TestCase):
         self.assertNotIn("blueprint=", mat_label)
         self.assertNotIn("blueprint=", pat_label)
 
-    def test_curate_batch_skips_missing_required_artifacts(self) -> None:
+    def test_curate_batch_includes_cases_with_missing_haplotype_locus(self) -> None:
         missing_pat_tsv = self.tmpdir / "missing_pat.tsv"
         missing_pat_tsv.write_text(
             (
@@ -1286,18 +1540,26 @@ class CliTestCase(unittest.TestCase):
 
         run_doc = read_json(run_dir / "run.json")
         self.assertEqual(run_doc["state"]["curate_batch"]["status"], "prepared")
-        self.assertEqual(run_doc["state"]["curate_batch"]["request_count"], 1)
-        self.assertEqual(run_doc["state"]["curate_batch"]["skipped_missing_artifacts"], 1)
+        self.assertEqual(run_doc["state"]["curate_batch"]["request_count"], 2)
+        self.assertEqual(run_doc["state"]["curate_batch"]["skipped_missing_artifacts"], 0)
+
+        request_file = Path(run_doc["state"]["curate_batch"]["request_file"])
+        rows = [json.loads(line) for line in request_file.read_text(encoding="utf-8").splitlines() if line.strip()]
+        self.assertEqual(len(rows), 2)
+        first_payload = json.loads(rows[0]["body"]["messages"][1]["content"][0]["text"])
+        self.assertEqual([item["artifact_key"] for item in first_payload["evidence_panels"]], ["ref_pacbio", "mat_pacbio"])
+        self.assertEqual(first_payload["unavailable_haplotype_panels"][0]["view"], "pat")
+        self.assertIn("assembly haplotype itself", first_payload["panel_interpretation_guide"]["assembly_haplotype_panels"])
 
         cases = read_jsonl(run_dir / "state" / "cases.jsonl")
-        self.assertEqual(cases[0]["curation"]["status"], "skipped")
-        self.assertIn("Skipped batch curation", cases[0]["curation"]["error"])
+        self.assertEqual(cases[0]["curation"]["status"], "pending")
         self.assertEqual(cases[1]["curation"]["status"], "pending")
 
         report = build_audit(cases)
         self.assertEqual(report["summary"]["curation_failed"], 0)
-        self.assertEqual(report["summary"]["curation_skipped"], 1)
-        self.assertEqual(report["details"][0]["curation_status"], "skipped")
+        self.assertEqual(report["summary"]["curation_skipped"], 0)
+        self.assertEqual(report["summary"]["missing_required_artifacts"], 0)
+        self.assertEqual(report["summary"]["cases_with_unavailable_haplotype_panels"], 1)
 
     def test_ingest_batch_results_updates_cases(self) -> None:
         run_dir = self._import_run("batch_ingest", "sample_session_with_element.xml")
@@ -1334,6 +1596,9 @@ class CliTestCase(unittest.TestCase):
                                 "content": json.dumps(
                                     {
                                         "decision": "benchmark_correct",
+                                        "ref_panel_assessment": "Mock batch ref-panel assessment from synthetic result payload.",
+                                        "mat_panel_assessment": "Mock batch maternal-panel assessment from synthetic result payload.",
+                                        "pat_panel_assessment": "Mock batch paternal-panel assessment from synthetic result payload.",
                                         "rationale_text": "Mock batch rationale from synthetic result payload.",
                                         "evidence_summary": "Mock summary from synthetic batch output.",
                                         "confidence_note": "high",
@@ -1374,6 +1639,474 @@ class CliTestCase(unittest.TestCase):
             self.assertEqual(case["curation"]["status"], "complete")
             self.assertEqual(case["curation"]["result"]["decision"], "benchmark_correct")
             self.assertEqual(case["curation"]["result"]["prompt_version"], "v1-batch")
+            self.assertTrue(case["curation"]["result"]["ref_panel_assessment"].strip())
+
+    def test_ingest_batch_results_preserves_batch_provenance_for_reporting(self) -> None:
+        run_dir = self._import_run("batch_ingest_report", "sample_session_with_element.xml")
+        code = main(
+            [
+                "--runs-dir",
+                str(self.runs_dir),
+                "render",
+                "--run-id",
+                "batch_ingest_report",
+                "--profile",
+                "pacbio-core",
+                "--workers",
+                "2",
+                "--igv-cmd",
+                str(self.fake_igv),
+            ]
+        )
+        self.assertEqual(code, 0)
+
+        code = main(
+            [
+                "--runs-dir",
+                str(self.runs_dir),
+                "curate-batch",
+                "--run-id",
+                "batch_ingest_report",
+                "--model",
+                "gpt-4.1",
+                "--image-mode",
+                "data-url",
+            ]
+        )
+        self.assertEqual(code, 0)
+
+        cases = read_jsonl(run_dir / "state" / "cases.jsonl")
+        results_path = self.tmpdir / "batch_report_results.jsonl"
+        with results_path.open("w", encoding="utf-8") as handle:
+            for case in cases:
+                body = {
+                    "id": "chatcmpl_fake",
+                    "object": "chat.completion",
+                    "model": "gpt-4.1",
+                    "choices": [
+                        {
+                            "index": 0,
+                            "message": {
+                                "role": "assistant",
+                                "content": json.dumps(
+                                    {
+                                        "decision": "benchmark_correct",
+                                        "ref_panel_assessment": "Mock batch ref-panel assessment from synthetic result payload.",
+                                        "mat_panel_assessment": "Mock batch maternal-panel assessment from synthetic result payload.",
+                                        "pat_panel_assessment": "Mock batch paternal-panel assessment from synthetic result payload.",
+                                        "rationale_text": "Mock batch rationale from synthetic result payload.",
+                                        "evidence_summary": "Mock summary from synthetic batch output.",
+                                        "confidence_note": "high",
+                                    }
+                                ),
+                            },
+                            "finish_reason": "stop",
+                        }
+                    ],
+                }
+                row = {
+                    "custom_id": case["case_id"],
+                    "response": {
+                        "status_code": 200,
+                        "body": body,
+                    },
+                    "error": None,
+                }
+                handle.write(json.dumps(row) + "\n")
+
+        code = main(
+            [
+                "--runs-dir",
+                str(self.runs_dir),
+                "ingest-batch-results",
+                "--run-id",
+                "batch_ingest_report",
+                "--results-jsonl",
+                str(results_path),
+                "--model-fallback",
+                "gpt-4.1",
+            ]
+        )
+        self.assertEqual(code, 0)
+
+        labels_path = self.tmpdir / "batch_report_labels.jsonl"
+        labels_path.write_text(
+            "\n".join(
+                json.dumps(
+                    {
+                        "case_id": case["case_id"],
+                        "expected_decision": "benchmark_correct",
+                    }
+                )
+                for case in cases
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+        code = main(
+            [
+                "--runs-dir",
+                str(self.runs_dir),
+                "evaluate",
+                "--run-id",
+                "batch_ingest_report",
+                "--labels",
+                str(labels_path),
+            ]
+        )
+        self.assertEqual(code, 0)
+
+        report_path = self.tmpdir / "batch_report.json"
+        code = main(
+            [
+                "--runs-dir",
+                str(self.runs_dir),
+                "report",
+                "--run-id",
+                "batch_ingest_report",
+                "--out",
+                str(report_path),
+            ]
+        )
+        self.assertEqual(code, 0)
+
+        run_doc = read_json(run_dir / "run.json")
+        curate_state = run_doc["state"]["curate"]
+        self.assertEqual(curate_state["backend"], "openai-batch")
+        self.assertEqual(curate_state["model"], "gpt-4.1")
+        self.assertEqual(curate_state["prompt_version"], "v4-assembly-aware-haplotype-guidance-batch")
+
+        evaluate_state = run_doc["state"]["evaluate"]
+        self.assertEqual(evaluate_state["backend"], "openai-batch")
+        self.assertEqual(evaluate_state["model"], "gpt-4.1")
+        self.assertEqual(evaluate_state["prompt_version"], "v4-assembly-aware-haplotype-guidance-batch")
+
+        report = read_json(report_path)
+        self.assertEqual(report["curate"]["backend"], "openai-batch")
+        self.assertEqual(report["curate"]["model"], "gpt-4.1")
+        self.assertEqual(report["curate"]["prompt_version"], "v4-assembly-aware-haplotype-guidance-batch")
+        self.assertEqual(report["evaluate"]["prompt_version"], "v4-assembly-aware-haplotype-guidance-batch")
+
+    def test_evaluate_scores_run_against_labels(self) -> None:
+        run_dir = self._import_run("evaluate_run", "sample_session_with_element.xml")
+        code = main(
+            [
+                "--runs-dir",
+                str(self.runs_dir),
+                "render",
+                "--run-id",
+                "evaluate_run",
+                "--profile",
+                "pacbio-core",
+                "--workers",
+                "2",
+                "--igv-cmd",
+                str(self.fake_igv),
+            ]
+        )
+        self.assertEqual(code, 0)
+
+        code = main(
+            [
+                "--runs-dir",
+                str(self.runs_dir),
+                "curate",
+                "--run-id",
+                "evaluate_run",
+                "--model",
+                "gpt-4.1",
+                "--dry-run",
+            ]
+        )
+        self.assertEqual(code, 0)
+
+        cases = read_jsonl(run_dir / "state" / "cases.jsonl")
+        labels_path = self.tmpdir / "labels.jsonl"
+        label_rows = [
+            {"case_id": cases[0]["case_id"], "expected_decision": cases[0]["curation"]["result"]["decision"]},
+            {"case_id": cases[1]["case_id"], "expected_decision": "benchmark_correct"},
+        ]
+        labels_path.write_text("\n".join(json.dumps(row) for row in label_rows) + "\n", encoding="utf-8")
+
+        report_path = self.tmpdir / "evaluation_report.json"
+        code = main(
+            [
+                "--runs-dir",
+                str(self.runs_dir),
+                "evaluate",
+                "--run-id",
+                "evaluate_run",
+                "--labels",
+                str(labels_path),
+                "--out",
+                str(report_path),
+            ]
+        )
+        self.assertEqual(code, 0)
+        self.assertTrue(report_path.exists())
+
+        run_doc = read_json(run_dir / "run.json")
+        report = run_doc["state"]["evaluate"]
+        self.assertEqual(report["status"], "complete")
+        self.assertEqual(report["summary"]["labeled_cases"], 2)
+        self.assertEqual(report["summary"]["scored_cases"], 2)
+        self.assertEqual(report["summary"]["correct"], 1)
+        self.assertEqual(report["summary"]["incorrect"], 1)
+        self.assertEqual(report["prompt_version"], "v4-assembly-aware-haplotype-guidance")
+        self.assertAlmostEqual(report["summary"]["agreement_rate"], 0.5)
+        self.assertIn("INS", report["by_sv_type"])
+        self.assertIn("DEL", report["by_sv_type"])
+        self.assertEqual(report["by_region_class"]["other"]["total"], 1)
+        self.assertEqual(report["by_region_class"]["tandem_repeat_or_difficult"]["total"], 1)
+
+    def test_report_summarizes_run_state(self) -> None:
+        run_dir = self._import_run("report_run", "sample_session_with_element.xml")
+        code = main(
+            [
+                "--runs-dir",
+                str(self.runs_dir),
+                "render",
+                "--run-id",
+                "report_run",
+                "--profile",
+                "pacbio-core",
+                "--workers",
+                "2",
+                "--igv-cmd",
+                str(self.fake_igv),
+            ]
+        )
+        self.assertEqual(code, 0)
+
+        code = main(
+            [
+                "--runs-dir",
+                str(self.runs_dir),
+                "curate-batch",
+                "--run-id",
+                "report_run",
+                "--model",
+                "gpt-4.1",
+                "--image-mode",
+                "data-url",
+            ]
+        )
+        self.assertEqual(code, 0)
+
+        code = main(
+            [
+                "--runs-dir",
+                str(self.runs_dir),
+                "curate",
+                "--run-id",
+                "report_run",
+                "--model",
+                "gpt-4.1",
+                "--dry-run",
+            ]
+        )
+        self.assertEqual(code, 0)
+
+        cases = read_jsonl(run_dir / "state" / "cases.jsonl")
+        labels_path = self.tmpdir / "report_labels.jsonl"
+        labels_path.write_text(
+            "\n".join(
+                json.dumps(
+                    {
+                        "case_id": case["case_id"],
+                        "expected_decision": case["curation"]["result"]["decision"],
+                    }
+                )
+                for case in cases
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+        code = main(
+            [
+                "--runs-dir",
+                str(self.runs_dir),
+                "evaluate",
+                "--run-id",
+                "report_run",
+                "--labels",
+                str(labels_path),
+            ]
+        )
+        self.assertEqual(code, 0)
+
+        report_path = self.tmpdir / "run_report.json"
+        code = main(
+            [
+                "--runs-dir",
+                str(self.runs_dir),
+                "report",
+                "--run-id",
+                "report_run",
+                "--out",
+                str(report_path),
+                "--max-problem-cases",
+                "2",
+            ]
+        )
+        self.assertEqual(code, 0)
+
+        report = read_json(report_path)
+        self.assertEqual(report["run_id"], "report_run")
+        self.assertEqual(report["summary"]["render_complete"], 2)
+        self.assertEqual(report["summary"]["curation_complete"], 2)
+        self.assertEqual(report["summary"]["curation_pending"], 0)
+        self.assertEqual(report["curate"]["prompt_version"], "v4-assembly-aware-haplotype-guidance")
+        self.assertEqual(report["batch"]["status"], "prepared")
+        self.assertEqual(report["batch"]["request_count"], 2)
+        self.assertEqual(report["evaluate"]["summary"]["agreement_rate"], 1.0)
+        self.assertEqual(report["problem_case_count"], 0)
+        self.assertEqual(report["problem_cases"], [])
+
+    def test_dashboard_generates_html_with_rationale_and_metadata(self) -> None:
+        run_dir = self._import_run("dashboard_run", "sample_session_with_element.xml")
+        code = main(
+            [
+                "--runs-dir",
+                str(self.runs_dir),
+                "render",
+                "--run-id",
+                "dashboard_run",
+                "--profile",
+                "pacbio-core",
+                "--workers",
+                "2",
+                "--igv-cmd",
+                str(self.fake_igv),
+            ]
+        )
+        self.assertEqual(code, 0)
+
+        code = main(
+            [
+                "--runs-dir",
+                str(self.runs_dir),
+                "curate",
+                "--run-id",
+                "dashboard_run",
+                "--model",
+                "gpt-4.1",
+                "--dry-run",
+            ]
+        )
+        self.assertEqual(code, 0)
+
+        cases = read_jsonl(run_dir / "state" / "cases.jsonl")
+        labels_path = self.tmpdir / "dashboard_labels.jsonl"
+        labels_path.write_text(
+            "\n".join(
+                json.dumps(
+                    {
+                        "case_id": case["case_id"],
+                        "expected_decision": case["curation"]["result"]["decision"],
+                        "notes": f"label-note-{index}",
+                    }
+                )
+                for index, case in enumerate(cases, start=1)
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+        code = main(
+            [
+                "--runs-dir",
+                str(self.runs_dir),
+                "evaluate",
+                "--run-id",
+                "dashboard_run",
+                "--labels",
+                str(labels_path),
+            ]
+        )
+        self.assertEqual(code, 0)
+
+        out_path = self.tmpdir / "dashboard.html"
+        code = main(
+            [
+                "--runs-dir",
+                str(self.runs_dir),
+                "dashboard",
+                "--run-id",
+                "dashboard_run",
+                "--out",
+                str(out_path),
+            ]
+        )
+        self.assertEqual(code, 0)
+        self.assertTrue(out_path.exists())
+
+        html = out_path.read_text(encoding="utf-8")
+        self.assertIn("SV Curation Dashboard", html)
+        self.assertIn(cases[0]["case_id"], html)
+        self.assertIn("Dry-run heuristic decision based on unique_to label", html)
+        self.assertIn("ref_panel_assessment", html)
+        self.assertIn('"expected_decision"', html)
+        self.assertIn('"SVTYPE"', html)
+        self.assertIn("label-note-1", html)
+
+        run_doc = read_json(run_dir / "run.json")
+        dashboard_state = run_doc["state"]["dashboard"]
+        self.assertEqual(dashboard_state["status"], "complete")
+        self.assertEqual(Path(dashboard_state["file"]).resolve(), out_path.resolve())
+        self.assertEqual(Path(dashboard_state["labels_path"]).resolve(), labels_path.resolve())
+
+    def test_render_logs_progress_to_stderr_and_keeps_json_stdout(self) -> None:
+        self._import_run("render_logging", "sample_session_pacbio_only.xml")
+
+        stdout_buffer = io.StringIO()
+        stderr_buffer = io.StringIO()
+        with contextlib.redirect_stdout(stdout_buffer), contextlib.redirect_stderr(stderr_buffer):
+            code = main(
+                [
+                    "--runs-dir",
+                    str(self.runs_dir),
+                    "render",
+                    "--run-id",
+                    "render_logging",
+                    "--profile",
+                    "pacbio-core",
+                    "--workers",
+                    "2",
+                    "--igv-cmd",
+                    str(self.fake_igv),
+                ]
+            )
+        self.assertEqual(code, 0)
+
+        stdout_payload = json.loads(stdout_buffer.getvalue())
+        self.assertEqual(stdout_payload["status"], "complete")
+
+        stderr_text = stderr_buffer.getvalue()
+        self.assertIn("render: prepared", stderr_text)
+        self.assertIn("render: completed", stderr_text)
+
+    def test_quiet_suppresses_progress_logs(self) -> None:
+        self._import_run("quiet_report", "sample_session_pacbio_only.xml")
+
+        stdout_buffer = io.StringIO()
+        stderr_buffer = io.StringIO()
+        with contextlib.redirect_stdout(stdout_buffer), contextlib.redirect_stderr(stderr_buffer):
+            code = main(
+                [
+                    "--runs-dir",
+                    str(self.runs_dir),
+                    "--quiet",
+                    "report",
+                    "--run-id",
+                    "quiet_report",
+                ]
+            )
+        self.assertEqual(code, 0)
+        self.assertEqual(stderr_buffer.getvalue(), "")
+        self.assertEqual(json.loads(stdout_buffer.getvalue())["run_id"], "quiet_report")
 
 
 if __name__ == "__main__":

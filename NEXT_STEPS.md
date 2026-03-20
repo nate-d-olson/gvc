@@ -2,46 +2,33 @@
 
 ## Summary
 
-The rendering and batch-orchestration parts of the CLI are working for the current GRCh38 plus Manta test set. The main problem is decision quality: the model is not yet making correct SV curation calls consistently, even though `ref`, `mat`, and `pat` images are available.
+The current codebase now covers the full structural-variant `pacbio-core` loop: import, render, direct curation, batch preparation/submission/ingest, evaluation, export, audit, and reporting. The main remaining problem is still decision quality, not orchestration.
 
-## Immediate Work
+## Highest Priority
 
-- Improve prompt structure so each evidence image is explicitly labeled as `ref`, `mat`, or `pat`, and tied to the corresponding locus.
-- Make the prompt tell the model how haplotype evidence should affect the decision, not just that images are present.
-- Include clearer instructions for reconciling benchmark and comparison evidence against haplotype-resolved alignments.
-- Version the prompt so test runs can be compared across prompt revisions.
+- Build and maintain a small adjudicated validation set that is fast to rerun for prompt and evidence changes.
+- Treat `evaluate` output as the main gate for prompt revisions rather than relying on anecdotal single-run inspection.
+- Use the static evaluation dashboard as the default qualitative review surface so prompt iterations can be traced back to concrete `rationale_text` patterns by decision class and metadata bucket.
+- Keep improving the prompt and evidence bundle so the model distinguishes benchmark-only vs comparison-only explanations more reliably in difficult loci.
 
-## Evidence Packaging
+## Evidence And Prompting
 
-- Change batch payload construction so the user message does not send unlabeled image blocks only.
-- Precede each image with a short text item describing the genome view (`ref`, `mat`, `pat`).
-- Precede each image with a short text item describing the technology (`PacBio`).
-- Precede each image with a short text item describing the locus string used for the snapshot.
-- Preserve image ordering, but stop relying on ordering alone to carry meaning.
-- Consider adding optional Element Long Insert evidence only after PacBio-only prompting is producing stable results.
+- Keep iterating on the current assembly-aware haplotype-guidance prompt instead of reverting to unlabeled image bundles.
+- Preserve the current panel semantics in future prompt edits: `mat` and `pat` clean reads support the assembly haplotype, and missing haplotype coordinates mean unavailable evidence rather than negative evidence.
+- Use the new structured panel assessment fields as part of prompt review and grading, not just the final decision and free-text rationale.
+- Add more non-image context to the case payload when it materially helps, especially repeat structure, low-complexity context, nearby-complexity summaries, and selective INFO-field interpretation.
+- Test dual-scale evidence bundles for hard loci so the model can see both breakpoint-local structure and wider repeat/context structure.
+- Decide whether optional Element Long evidence should remain secondary or become part of the default evaluation bundle for some locus classes.
 
-## Curation Notes
+## Rendering And Session Manifests
 
-- Capture known systematic sequencing errors and technology-specific biases in the prompt and evaluation notes, so the model can distinguish likely biology from likely assay or alignment artifacts.
-- Add explicit guidance for repeat-heavy loci, especially when indels or breakpoint placement can move within tandem repeat structure without changing the underlying event interpretation.
-- Test larger snapshot windows for difficult loci, because narrow windows can hide repeat context, neighboring misalignments, and breakpoint ambiguity that become visible when more flanking sequence is shown.
-- Use the BED and track context already present in the IGV session to explain the genomic setting of each call, including repeat annotations, segmental duplications, odd regions, benchmark regions, and any other stratification tracks that help explain why a locus is difficult.
-- Pass genomic-context summaries to the model as text instead of expecting it to infer everything from the image alone.
-- Consider adding both a local evidence view and a wider context view for the same locus when generating future snapshots.
-- Bring in other non-image evidence where useful, including benchmark and comparison VCF fields, SV type and size, tandem repeat annotations from the discrepancy TSV, nearby variant structure, and any assembly- or haplotype-derived context that clarifies whether the benchmark or comparison callset is more plausible.
+- Extend manifest-based filtering beyond the current GRCh38 structural-variant pilot.
+- Add assembly-space manifest blueprints for `mat` and `pat` sessions so assembly-space rendering does not have to fall back to technology-name filtering.
+- Decide whether the current filtered `full` mode should stay minimal or whether more context tracks should be preserved by default without requiring a manifest.
 
-## Evaluation Plan
+## Workflow Polish
 
-- Create a small adjudicated validation subset from the current Manta list with expected `benchmark_correct`, `comparison_correct`, or `unsure` labels.
-- Re-run the same subset across prompt versions and compare agreement against the expected labels.
-- Track overall agreement.
-- Track agreement by SV type.
-- Track agreement in tandem repeat or difficult regions.
-- Track frequency of `unsure`.
-- Do not treat full-batch outputs as production-ready until the validation subset shows acceptable agreement.
-
-## Workflow Follow-Ups
-
-- Add a batch status helper so submission, polling, ingest, and export can be run with less manual bookkeeping.
-- Add a compact per-run report summarizing rendered cases, skipped cases, prompt version, model, and batch outcome.
-- Keep missing-locus rows as explicit skips in exports and reports so they do not look like model failures.
+- Add a lightweight batch status/poll helper so submit, poll, ingest, and report require less manual bookkeeping.
+- Keep export/report output centered on explicit skips vs failures so missing loci do not look like model mistakes.
+- Expand tests around mixed workflows, especially batch ingest plus evaluation/reporting, whenever run-state fields change.
+- Consider dashboard diff or comparison views once prompt iteration starts producing multiple labeled runs that need side-by-side inspection.

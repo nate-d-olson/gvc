@@ -1,0 +1,466 @@
+# Status note:
+# - The current CLI only consumes this manifest for the structural-variant
+#   `pacbio-core` render path.
+# - The currently wired blueprints are `stvar_pacbio_grch38` and
+#   `stvar_element_long_grch38`.
+# - The broader catalog below remains a draft manifest for future expansion.
+
+project:
+  name: hg002_q100_curation
+  version: draft-0
+  notes:
+    - "Derived from the 2025-01-17 GRCh38 small-variant and structural-variant IGV curation sessions."
+    - "GRCh38 and assembly-space resources are not yet fully equivalent."
+    - "Render strategy assumes one sequencing technology per image."
+
+policies:
+  panel_order_source: "Use the ordering from the current smvar and stvar curation sessions by default."
+  comparison_callset_required: true
+  detailed_stratification_bundles_optional: true
+  eval_seed_set: "Use the existing manually curated variant set."
+  eval_hard_subset: "Carve out a smaller hardest-case subset for tuning and evals."
+  context_priorities:
+    homopolymer:
+      - element_short_insert
+      - onso
+      - illumina
+    larger_repetitive_variation:
+      - pacbio_hifi
+      - ont_ul
+    ont_preferred_when:
+      - "repeat_size_gt_20kb"
+      - "high_sequence_similarity"
+
+provenance:
+  source_sessions:
+    smvar_grch38:
+      filename: "HG002Q100v1.1-smvar-bench-20250117-curation_igv.xml"
+    stvar_grch38:
+      filename: "HG002Q100v1.1-stvar-bench-20250117-curation_igv.xml"
+  curation_guide:
+    filename: "GIAB IGV Manual Curation Guide.md"
+
+references:
+  grch38_giabv3:
+    kind: fasta
+    uri: "https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/release/references/GRCh38/GRCh38_GIABv3_no_alt_analysis_set_maskedGRC_decoys_MAP2K3_KMT2C_KCNJ18.fasta.gz"
+  hg002_mat_v1_1:
+    kind: fasta
+    uri: "https://s3-us-west-2.amazonaws.com/human-pangenomics/T2T/HG002/assemblies/hg002v1.1.mat_Y_EBV_MT.fasta.z"
+  hg002_pat_v1_1:
+    kind: fasta
+    uri: "https://s3-us-west-2.amazonaws.com/human-pangenomics/T2T/HG002/assemblies/hg002v1.1.pat_X_EBV_MT.fasta.gz"
+
+benchmarks:
+  smvar_grch38_v5_0q:
+    kind: vcf
+    uri: "https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/release/AshkenazimTrio/HG002_NA24385_son/v5.0q/HG002_GRCh38_v5.0q_smvar.vcf.gz"
+  smvar_grch38_v5_0q_bed:
+    kind: bed
+    uri: "https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/release/AshkenazimTrio/HG002_NA24385_son/v5.0q/HG002_GRCh38_v5.0q_smvar.benchmark.bed"
+  stvar_grch38_v5_0q:
+    kind: vcf
+    uri: "https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/release/AshkenazimTrio/HG002_NA24385_son/v5.0q/HG002_GRCh38_v5.0q_stvar.vcf.gz"
+  stvar_grch38_v5_0q_bed:
+    kind: bed
+    uri: "https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/release/AshkenazimTrio/HG002_NA24385_son/v5.0q/HG002_GRCh38_v5.0q_stvar.benchmark.bed"
+  draft_smvar_grch38_20250117:
+    kind: vcf
+    uri: "https://giab-data.s3.amazonaws.com/defrabb_runs/20250117_v0.020_HG002Q100v1.1/results/draft_benchmarksets/GRCh38_HG002-T2TQ100v1.1-dipz2k_smvar-excluded/GRCh38_HG2-T2TQ100-V1.1_smvar_dipcall-z2k.vcf.gz"
+  draft_smvar_grch38_20250117_bed:
+    kind: bed
+    uri: "https://giab-data.s3.amazonaws.com/defrabb_runs/20250117_v0.020_HG002Q100v1.1/results/draft_benchmarksets/GRCh38_HG002-T2TQ100v1.1-dipz2k_smvar-excluded/GRCh38_HG2-T2TQ100-V1.1_smvar_dipcall-z2k.benchmark.bed"
+  draft_stvar_grch38_20250117:
+    kind: vcf
+    uri: "https://giab-data.s3.amazonaws.com/defrabb_runs/20250117_v0.020_HG002Q100v1.1/results/draft_benchmarksets/GRCh38_HG002-T2TQ100v1.1-dipz2k_stvar-excluded/GRCh38_HG2-T2TQ100-V1.1_stvar_dipcall-z2k.vcf.gz"
+  draft_stvar_grch38_20250117_bed:
+    kind: bed
+    uri: "https://giab-data.s3.amazonaws.com/defrabb_runs/20250117_v0.020_HG002Q100v1.1/results/draft_benchmarksets/GRCh38_HG002-T2TQ100v1.1-dipz2k_stvar-excluded/GRCh38_HG2-T2TQ100-V1.1_stvar_dipcall-z2k.benchmark.bed"
+
+stratifications:
+  grch38_all_v3_6:
+    kind: tar_gz
+    uri: "https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/release/genome-stratifications/v3.6/genome-stratifications-GRCh38@all.tar.gz"
+  hg002_mat_all_v3_6:
+    kind: tar_gz
+    uri: "https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/release/genome-stratifications/v3.6/genome-stratifications-HG002.mat@all.tar.gz"
+  hg002_pat_all_v3_6:
+    kind: tar_gz
+    uri: "https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/release/genome-stratifications/v3.6/genome-stratifications-HG002.pat@all.tar.gz"
+  repeats_grch38:
+    kind: bed
+    uri: "https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/release/references/GRCh38/resources/hg38.repeats.bed.gz"
+  segdups_grch38:
+    kind: bed
+    uri: "https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/release/references/GRCh38/resources/hg38.segdups.bed.gz"
+  oddregions_grch38:
+    kind: bed
+    uri: "https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/release/references/GRCh38/resources/hg38.oddRegions.bed.gz"
+  refseq_curated_grch38:
+    kind: annotation
+    uri: "https://hgdownload.soe.ucsc.edu/goldenPath/hg38/database/ncbiRefSeqCurated.txt.gz"
+  self_chain_grch38:
+    kind: bam
+    uri: "https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/release/references/GRCh38/resources/hg38_self_chain.bam"
+  shadow_svs_grch38:
+    kind: bed
+    uri: "https://giab-data.s3.amazonaws.com/external_evaluations/20250117_v0.020_HG002Q100v1.1/evaluations/stvar/misc/giab_v1.1_curation/grch38_shadow_svs.bed"
+
+alignments:
+  assembly_hap1_to_grch38:
+    kind: bam
+    target_space: grch38
+    technology: dipcall
+    hap_mode: hap_specific
+    uri: "https://giab-data.s3.amazonaws.com/defrabb_runs/20250117_v0.020_HG002Q100v1.1/results/asm_varcalls/GRCh38_HG002-T2TQ100v1.1-dipz2k/GRCh38_HG2-T2TQ100-V1.1_dipcall-z2k.hap1.bam"
+  assembly_hap2_to_grch38:
+    kind: bam
+    target_space: grch38
+    technology: dipcall
+    hap_mode: hap_specific
+    uri: "https://giab-data.s3.amazonaws.com/defrabb_runs/20250117_v0.020_HG002Q100v1.1/results/asm_varcalls/GRCh38_HG002-T2TQ100v1.1-dipz2k/GRCh38_HG2-T2TQ100-V1.1_dipcall-z2k.hap2.bam"
+  pacbio_hifi_grch38:
+    kind: bam
+    target_space: grch38
+    technology: pacbio_hifi
+    hap_mode: haplotagged
+    uri: "https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/data/AshkenazimTrio/HG002_NA24385_son/PacBio_HiFi-Revio_20231031/HG002_PacBio-HiFi-Revio_20231031_48x_GRCh38-GIABv3.bam"
+  ont_ul_grch38:
+    kind: bam
+    target_space: grch38
+    technology: ont_ul
+    hap_mode: haplotagged
+    uri: "https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/data/AshkenazimTrio/HG002_NA24385_son/UCSC_Ultralong_OxfordNanopore_Promethion/HG002_GRCh38_ONT-UL_UCSC_20200508.phased.bam"
+  ont_ul_grch38_session_20250117:
+    kind: bam
+    target_space: grch38
+    technology: ont_ul
+    hap_mode: haplotagged
+    notes:
+      - "Matches the 2025-01-17 IGV sessions and should be preferred when reproducing those sessions exactly."
+    uri: "https://giab-data.s3.amazonaws.com/XY_evaluation/11_16_22_R1041_HG002_UL_Kit14_260_Guppy_6.3.8_sup.pass.lt100kb_sorted_haplotagged.bam"
+  illumina_grch38:
+    kind: bam
+    target_space: grch38
+    technology: illumina
+    hap_mode: combined
+    uri: "https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/data/AshkenazimTrio/HG002_NA24385_son/NIST_HiSeq_HG002_Homogeneity-10953946/NHGRI_Illumina300X_AJtrio_novoalign_bams/HG002.GRCh38.60x.1.bam"
+  element_long_insert_grch38:
+    kind: bam
+    target_space: grch38
+    technology: element_long_insert
+    hap_mode: combined
+    uri: "https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/data/AshkenazimTrio/HG002_NA24385_son/Element_AVITI_20240920/HG002_Element-LngInsert_34x_GRCh38-GIABv3.bam"
+  element_short_insert_grch38:
+    kind: bam
+    target_space: grch38
+    technology: element_short_insert
+    hap_mode: combined
+    uri: "https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/data/AshkenazimTrio/HG002_NA24385_son/Element_AVITI_20240920/HG002_Element-StdInsert_80x_GRCh38-GIABv3.bam"
+  onso_grch38:
+    kind: bam
+    target_space: grch38
+    technology: onso
+    hap_mode: combined
+    uri: "https://downloads.pacbcloud.com/public/onso/2024Q1/WGS/NIST_HG_Trio/hg002/bams/HG002_Onso_trimmed.bam"
+  ont_ul_assembly:
+    kind: bam
+    target_space: assembly
+    technology: ont_ul
+    hap_mode: combined
+    uri: "https://s3-us-west-2.amazonaws.com/human-pangenomics/T2T/HG002/assemblies/polishing/HG002/v1.1/mapping/ont_r10_ul_dorado/hg002v1.1_ont_r10_ul_dorado.bam"
+  ont_q28_assembly:
+    kind: bam
+    target_space: assembly
+    technology: ont_q28
+    hap_mode: combined
+    uri: "https://s3-us-west-2.amazonaws.com/human-pangenomics/T2T/HG002/assemblies/polishing/HG002/v1.1/mapping/ont_q28_lc24/hg002v1.1_ont_q28_lc24.bam"
+  element_mat_assembly:
+    kind: bam
+    target_space: mat_assembly
+    technology: element_short_insert
+    hap_mode: hap_specific
+    uri: "https://s3-us-west-2.amazonaws.com/human-pangenomics/T2T/HG002/assemblies/polishing/HG002/v1.1/mapping/element_nist_ultraq_jun2024_all_to_one/hg002v1.1.mat.Y.EBV_element_hg002_ultraq_jun2024.bam"
+  element_pat_assembly:
+    kind: bam
+    target_space: pat_assembly
+    technology: element_short_insert
+    hap_mode: hap_specific
+    uri: "https://s3-us-west-2.amazonaws.com/human-pangenomics/T2T/HG002/assemblies/polishing/HG002/v1.1/mapping/element_nist_ultraq_jun2024_all_to_one/hg002v1.1.pat.X.EBV_element_hg002_ultraq_jun2024.bam"
+  onso_mat_assembly:
+    kind: bam
+    target_space: mat_assembly
+    technology: onso
+    hap_mode: hap_specific
+    uri: "https://s3-us-west-2.amazonaws.com/human-pangenomics/T2T/HG002/assemblies/polishing/HG002/v1.1/mapping/onso_NIST_2024Q1_all_to_one/hg002v1.1.mat.Y.EBV_onso_hg002_NIST_2024Q1.dedup.bam"
+  onso_pat_assembly:
+    kind: bam
+    target_space: pat_assembly
+    technology: onso
+    hap_mode: hap_specific
+    uri: "https://s3-us-west-2.amazonaws.com/human-pangenomics/T2T/HG002/assemblies/polishing/HG002/v1.1/mapping/onso_NIST_2024Q1_all_to_one/hg002v1.1.pat.X.EBV_onso_hg002_NIST_2024Q1.dedup.bam"
+  illumina_assembly:
+    kind: bam
+    target_space: assembly
+    technology: illumina
+    hap_mode: combined
+    uri: "https://s3-us-west-2.amazonaws.com/human-pangenomics/T2T/HG002/assemblies/polishing/HG002/v1.1/mapping/illumina_googlepcrfree/hg002v1.1_illumina_googlepcrfree_hg002.bam"
+
+comparison_callsets:
+  baylor_hifi_stvar_grch38_20250117:
+    kind: vcf
+    uri: "s3://giab-data/external_evaluations/20250117_v0.020_HG002Q100v1.1/evaluations/stvar/callsets/baylor-hifi/hg002_HiFi_GRCh38.vcf.gz"
+
+session_blueprints:
+  smvar_overview_grch38:
+    variant_class: smallvar
+    target_space: grch38
+    panel_family: benchmark
+    technologies: []
+    scales:
+      - local
+      - context
+    keep:
+      - draft_smvar_grch38_20250117_bed
+      - draft_smvar_grch38_20250117
+      - assembly_hap1_to_grch38
+      - assembly_hap2_to_grch38
+      - repeats_grch38
+      - segdups_grch38
+      - oddregions_grch38
+      - refseq_curated_grch38
+
+  smvar_onso_grch38:
+    variant_class: smallvar
+    target_space: grch38
+    panel_family: tech_evidence
+    technology: onso
+    scales:
+      - local
+      - context
+    keep:
+      - draft_smvar_grch38_20250117_bed
+      - draft_smvar_grch38_20250117
+      - assembly_hap1_to_grch38
+      - assembly_hap2_to_grch38
+      - onso_grch38
+      - repeats_grch38
+      - segdups_grch38
+      - oddregions_grch38
+      - refseq_curated_grch38
+
+  smvar_illumina_grch38:
+    variant_class: smallvar
+    target_space: grch38
+    panel_family: tech_evidence
+    technology: illumina
+    scales:
+      - local
+      - context
+    keep:
+      - draft_smvar_grch38_20250117_bed
+      - draft_smvar_grch38_20250117
+      - assembly_hap1_to_grch38
+      - assembly_hap2_to_grch38
+      - illumina_grch38
+      - repeats_grch38
+      - segdups_grch38
+      - oddregions_grch38
+      - refseq_curated_grch38
+
+  smvar_element_short_grch38:
+    variant_class: smallvar
+    target_space: grch38
+    panel_family: tech_evidence
+    technology: element_short_insert
+    scales:
+      - local
+      - context
+    keep:
+      - draft_smvar_grch38_20250117_bed
+      - draft_smvar_grch38_20250117
+      - assembly_hap1_to_grch38
+      - assembly_hap2_to_grch38
+      - element_short_insert_grch38
+      - repeats_grch38
+      - segdups_grch38
+      - oddregions_grch38
+      - refseq_curated_grch38
+
+  smvar_pacbio_grch38:
+    variant_class: smallvar
+    target_space: grch38
+    panel_family: tech_evidence
+    technology: pacbio_hifi
+    scales:
+      - local
+      - context
+    keep:
+      - draft_smvar_grch38_20250117_bed
+      - draft_smvar_grch38_20250117
+      - assembly_hap1_to_grch38
+      - assembly_hap2_to_grch38
+      - pacbio_hifi_grch38
+      - repeats_grch38
+      - segdups_grch38
+      - oddregions_grch38
+      - refseq_curated_grch38
+
+  smvar_ont_grch38:
+    variant_class: smallvar
+    target_space: grch38
+    panel_family: tech_evidence
+    technology: ont_ul
+    scales:
+      - local
+      - context
+    keep:
+      - draft_smvar_grch38_20250117_bed
+      - draft_smvar_grch38_20250117
+      - assembly_hap1_to_grch38
+      - assembly_hap2_to_grch38
+      - ont_ul_grch38_session_20250117
+      - repeats_grch38
+      - segdups_grch38
+      - oddregions_grch38
+      - refseq_curated_grch38
+
+  stvar_overview_grch38:
+    variant_class: stvar
+    target_space: grch38
+    panel_family: benchmark
+    scales:
+      - local
+      - context
+    keep:
+      - draft_stvar_grch38_20250117_bed
+      - draft_stvar_grch38_20250117
+      - baylor_hifi_stvar_grch38_20250117
+      - assembly_hap1_to_grch38
+      - assembly_hap2_to_grch38
+      - repeats_grch38
+      - segdups_grch38
+      - oddregions_grch38
+      - shadow_svs_grch38
+
+  stvar_pacbio_grch38:
+    variant_class: stvar
+    target_space: grch38
+    panel_family: tech_evidence
+    technology: pacbio_hifi
+    scales:
+      - local
+      - context
+    keep:
+      - draft_stvar_grch38_20250117_bed
+      - draft_stvar_grch38_20250117
+      - baylor_hifi_stvar_grch38_20250117
+      - assembly_hap1_to_grch38
+      - assembly_hap2_to_grch38
+      - pacbio_hifi_grch38
+      - repeats_grch38
+      - segdups_grch38
+      - oddregions_grch38
+      - shadow_svs_grch38
+
+  stvar_ont_grch38:
+    variant_class: stvar
+    target_space: grch38
+    panel_family: tech_evidence
+    technology: ont_ul
+    scales:
+      - local
+      - context
+      - macro
+    keep:
+      - draft_stvar_grch38_20250117_bed
+      - draft_stvar_grch38_20250117
+      - baylor_hifi_stvar_grch38_20250117
+      - assembly_hap1_to_grch38
+      - assembly_hap2_to_grch38
+      - ont_ul_grch38_session_20250117
+      - repeats_grch38
+      - segdups_grch38
+      - oddregions_grch38
+      - shadow_svs_grch38
+      - self_chain_grch38
+
+  stvar_element_long_grch38:
+    variant_class: stvar
+    target_space: grch38
+    panel_family: tech_evidence
+    technology: element_long_insert
+    scales:
+      - local
+      - context
+    keep:
+      - draft_stvar_grch38_20250117_bed
+      - draft_stvar_grch38_20250117
+      - baylor_hifi_stvar_grch38_20250117
+      - assembly_hap1_to_grch38
+      - assembly_hap2_to_grch38
+      - element_long_insert_grch38
+      - repeats_grch38
+      - segdups_grch38
+      - oddregions_grch38
+      - shadow_svs_grch38
+
+  stvar_element_short_grch38:
+    variant_class: stvar
+    target_space: grch38
+    panel_family: tech_evidence
+    technology: element_short_insert
+    scales:
+      - local
+      - context
+    keep:
+      - draft_stvar_grch38_20250117_bed
+      - draft_stvar_grch38_20250117
+      - baylor_hifi_stvar_grch38_20250117
+      - assembly_hap1_to_grch38
+      - assembly_hap2_to_grch38
+      - element_short_insert_grch38
+      - repeats_grch38
+      - segdups_grch38
+      - oddregions_grch38
+      - shadow_svs_grch38
+
+  stvar_illumina_grch38:
+    variant_class: stvar
+    target_space: grch38
+    panel_family: tech_evidence
+    technology: illumina
+    scales:
+      - local
+      - context
+    keep:
+      - draft_stvar_grch38_20250117_bed
+      - draft_stvar_grch38_20250117
+      - baylor_hifi_stvar_grch38_20250117
+      - assembly_hap1_to_grch38
+      - assembly_hap2_to_grch38
+      - illumina_grch38
+      - repeats_grch38
+      - segdups_grch38
+      - oddregions_grch38
+      - shadow_svs_grch38
+
+  stvar_onso_grch38:
+    variant_class: stvar
+    target_space: grch38
+    panel_family: tech_evidence
+    technology: onso
+    scales:
+      - local
+      - context
+    keep:
+      - draft_stvar_grch38_20250117_bed
+      - draft_stvar_grch38_20250117
+      - baylor_hifi_stvar_grch38_20250117
+      - assembly_hap1_to_grch38
+      - assembly_hap2_to_grch38
+      - onso_grch38
+      - repeats_grch38
+      - segdups_grch38
+      - oddregions_grch38
+      - shadow_svs_grch38

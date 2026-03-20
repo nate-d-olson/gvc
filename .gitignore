@@ -6,6 +6,7 @@ build/
 
 _runs/
 _smoke_runs/
+sv_curation_runs/
 
 venv/
 .venv/
@@ -14,3 +15,6 @@ Manta-1.6.0_BNCH0000082_HG002_diploidSV.vcf.gz
 Manta-1.6.0_BNCH0000082_HG002_diploidSV.vcf.gz.tbi
 ucla-manta_sampled_variant_tbl.tsv
 ucla-manta_sampled_variant_tbl_smoke3.tsv
+HG002Q100v1.1-smvar-bench-20250117-curation_igv.xml
+HG002Q100v1.1-stvar-bench-20250117-curation_igv.xml
+*.bam.bai
